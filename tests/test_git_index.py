@@ -14,6 +14,13 @@ from test_index_cache import CONFIG
 
 @unittest.skipUnless(os.environ.get("OTK_TEST_GIT") == "1", "requires Git")
 class TestGitIndex(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ))
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
+                     "GIT_NAMESPACE", "GIT_QUARANTINE_PATH"):
+            os.environ.pop(name, None)
+
     def test_cache_uses_subtree_and_invalidates_metadata(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

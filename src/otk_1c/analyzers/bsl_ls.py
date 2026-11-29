@@ -117,6 +117,11 @@ def critical_config(exe, config, work, rules):
         diagnostics = data.setdefault("diagnostics", {})
         if diagnostics.get("mode", "on") not in ("on", "only", "all"):
             return config, "BSL LS: режим diagnostics несовместим с обязательными правилами"
+        # Наличие fileinfo не подтверждает запуск правил, скрытых этим фильтром.
+        # Без достоверной таблицы уровней установленной версии допускаем только полный набор уровней.
+        if diagnostics.get("minimumLSPDiagnosticLevel", "Hint") != "Hint":
+            return config, ("BSL LS: minimumLSPDiagnosticLevel может скрывать обязательные правила; "
+                            "для подтверждения их выполнения требуется Hint или отсутствие фильтра")
         if set(rules).intersection(NEEDS_HELP.split(", ")):
             help_dir = (data.get("v8platform") or {}).get("binPath")
             if not help_dir or not (Path(help_dir) / "shcntx_ru.hbk").is_file():

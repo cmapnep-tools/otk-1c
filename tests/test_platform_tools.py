@@ -1,5 +1,6 @@
 """Хуки Platform Tools: соединение из аргументов vrunner и профиля, сводка отката."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,13 @@ class PtArgsTest(unittest.TestCase):
                                                 open_summary=False), 0)
         self.assertTrue(all("пропущена" in m for m in logs))
 
+    def test_cf_pre_reports_lock_open_failure(self):
+        cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
+        with patch.object(Path, "open", side_effect=PermissionError("lock unavailable")):
+            with self.assertRaisesRegex(InfraError, "lock unavailable"):
+                platform_tools.cf_pre(self.tmp, cfg, {}, open_summary=False)
+
+    @unittest.skipUnless(os.environ.get("OTK_TEST_GIT") == "1", "requires Git")
     def test_cf_pre_blocks_failed_static(self):
         run(self.tmp, "init", "-q")
         cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
@@ -105,6 +113,7 @@ class PtArgsTest(unittest.TestCase):
                     gate.return_value = outcome
                 self.assertEqual(platform_tools.cf_pre(self.tmp, cfg, {}, open_summary=False), 2)
 
+    @unittest.skipUnless(os.environ.get("OTK_TEST_GIT") == "1", "requires Git")
     def test_selected_new_files_and_list_changed(self):
         run(self.tmp, "init", "-q")
         root = self.tmp / "src/cf"

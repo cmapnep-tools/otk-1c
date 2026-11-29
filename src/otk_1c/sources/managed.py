@@ -29,10 +29,13 @@ def lease(repo, cfg):
             except OSError:
                 if not slot.exists():
                     raise
-    if not checkout._directory(slot) or not (slot / "owner").is_file() or (
-        (slot / "owner").read_text(encoding="utf-8") != owner
-    ):
-        raise InfraError("Не удалось подтвердить владельца служебного каталога", code="config-invalid")
+    owner_path = slot / "owner"
+    try:
+        owned = checkout._directory(slot) and owner_path.is_file() and owner_path.read_text(encoding="utf-8") == owner
+    except (OSError, UnicodeError) as exc:
+        raise InfraError(f"Не удалось прочитать отметку владельца {owner_path}: {exc}", code="config-invalid") from exc
+    if not owned:
+        raise InfraError(f"Не удалось подтвердить владельца служебного каталога: {owner_path}", code="config-invalid")
     with (slot / "lease").open("a+b") as lock:
         if not try_lock(lock):
             raise InfraError("Служебный каталог занят другим прогоном", code="checkout-busy")

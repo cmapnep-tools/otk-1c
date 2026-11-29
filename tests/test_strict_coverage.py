@@ -92,6 +92,12 @@ class TestStrictCoverage(unittest.TestCase):
                   patch.object(cli.config, "detect_extension"), patch.object(cli.pipeline, "static_step",
                                                                              return_value=step)):
                 self.assertEqual(cli.cmd_static(args), 2)
+                step["findings"] = [{"severity": "error", "module": path, "line": 1, "message": "Ошибка"}]
+                self.assertEqual(cli.cmd_static(args), 1)
+                step["infra"] = [{"reasonCode": "critical-rule-unchecked"}]
+                self.assertEqual(cli.cmd_static(args), 2)
+                step["infra"] = []
+                step["findings"] = []
                 step["analyzerInfo"]["bslls"]["checkedModules"] = [path]
                 self.assertEqual(cli.cmd_static(args), 0)
 

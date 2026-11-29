@@ -39,7 +39,7 @@ class TestCheckout(unittest.TestCase):
             "environment": {"ib": str(self.root / "fake"), "runDir": str(self.root / "runs")}})
         self.cfg["project"]["source"] = "src/cf"
 
-    def gate(self, opts, callback=None):
+    def gate(self, opts, callback=None, parent_check=None):
         self.run_dir = workspace.new_run(self.cfg, self.repo)
         observed = []
 
@@ -49,6 +49,8 @@ class TestCheckout(unittest.TestCase):
                              HEAD_MODULE.splitlines())
             if callback:
                 callback()
+            if parent_check:
+                parent_check(config.parent_dir(repo, cfg))
             return pipeline.runner.write(run_dir, {"timings": {}, "results": []}, kwargs["gate"], plan)
 
         def analyze(cfg, repo, run_dir, plan, tree, *args):
@@ -73,6 +75,20 @@ class TestCheckout(unittest.TestCase):
                     self.assertEqual(checkout.index_tree(self.repo), staged)
                 finally:
                     run(self.repo, "update-index", "--no-" + flag, path)
+
+    def test_sparse_present_worktree_input_is_captured(self):
+        path = "src/cf/" + self.module
+        run(self.repo, "commit", "-qm", "head")
+        run(self.repo, "sparse-checkout", "set", "--no-cone", "/.gitignore")
+        staged = checkout.index_tree(self.repo)
+        with self.assertRaisesRegex(gitdiff.GitError, "incomplete sparse checkout"):
+            checkout.index_tree(self.repo, ())
+        write(self.src, "Configuration.xml", CONFIG)
+        write(self.src, "CommonModules/М.xml", FLAGS)
+        write(self.src, self.module, "saved sparse module")
+        tree = checkout.index_tree(self.repo, ())
+        self.assertEqual(gitdiff.git(self.repo, "show", tree + ":" + path).lstrip("\ufeff"), "saved sparse module")
+        self.assertEqual(checkout.index_tree(self.repo), staged)
 
     def test_filtered_working_input_is_rejected(self):
         write(self.src, ".gitattributes", "*.bsl filter=external\n")
@@ -118,6 +134,12 @@ class TestCheckout(unittest.TestCase):
 
     def test_missing_required_selection_reports_path(self):
         name = "src/cf/lost.txt"
+        with self.assertRaisesRegex(gitdiff.GitError, name):
+            checkout.validate_selection(self.repo, "src/cf", (name,))
+
+    def test_selection_parent_component_is_file_reports_path(self):
+        write(self.src, "notes", "ordinary file")
+        name = "src/cf/notes/new.txt"
         with self.assertRaisesRegex(gitdiff.GitError, name):
             checkout.validate_selection(self.repo, "src/cf", (name,))
 
@@ -184,7 +206,17 @@ class TestCheckout(unittest.TestCase):
         self.assertEqual(stable["code"], 0)
         with self.assertRaises(InfraError):
             cli._plan_path(Namespace(plan=str(self.run_dir / "otk.json")), self.cfg, self.repo)
-        _, changed = self.gate(opts, lambda: parent.rename(self.root / "moved"))
+        expected = (parent / self.module).read_bytes()
+        captured_paths = []
+
+        def check_captured(captured):
+            captured_paths.append(captured)
+            self.assertNotEqual(captured, parent)
+            self.assertFalse(parent.exists())
+            self.assertEqual((captured / self.module).read_bytes(), expected)
+
+        _, changed = self.gate(opts, lambda: parent.rename(self.root / "moved"), check_captured)
+        self.assertEqual(len(captured_paths), 1)
         self.assertEqual(changed["code"], 2)
         self.assertFalse(json.loads((self.run_dir / "input-check.json").read_text())["valid"])
 
@@ -302,6 +334,37 @@ class TestCheckout(unittest.TestCase):
         path, result = self.gate(opts)
         self.assertEqual(path, self.repo)
         self.assertFalse(result["infra"])
+
+    def test_managed_owner_read_failures_report_config_invalid(self):
+        from otk_1c.errors import InfraError
+        from otk_1c.sources import managed
+
+        workspace.new_run(self.cfg, self.repo)
+        with managed.lease(self.repo, self.cfg) as slot:
+            owner = slot / "owner"
+            expected = owner.read_bytes()
+        owner.write_bytes(b"\xff")
+        with self.assertRaisesRegex(InfraError, "owner") as failure:
+            with managed.lease(self.repo, self.cfg):
+                self.fail("unreadable owner admitted")
+        self.assertEqual(failure.exception.code, "config-invalid")
+        self.assertEqual(owner.read_bytes(), b"\xff")
+        owner.write_bytes(expected)
+        original_read = Path.read_text
+
+        def unreadable(path, *args, **kwargs):
+            if path == owner:
+                raise PermissionError("owner temporarily unreadable")
+            return original_read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", unreadable):
+            with self.assertRaisesRegex(InfraError, "owner") as failure:
+                with managed.lease(self.repo, self.cfg):
+                    self.fail("unreadable owner admitted")
+        self.assertEqual(failure.exception.code, "config-invalid")
+        self.assertEqual(owner.read_bytes(), expected)
+        with managed.lease(self.repo, self.cfg) as recovered:
+            self.assertEqual(recovered, slot)
 
     def test_managed_repeat_interrupt_recovery_and_contention(self):
         from otk_1c.errors import InfraError

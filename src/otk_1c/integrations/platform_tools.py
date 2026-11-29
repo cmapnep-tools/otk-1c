@@ -364,12 +364,15 @@ def cf_pre(repo, cfg, conn, log=print, open_summary=True, command_id=None):
     if not _config_project(cfg, "cf-pre", log):
         return 0
     d = state_dir(cfg, repo, conn) if conn.get("ibconnection") else workspace.run_dir(cfg, repo) / "pt" / "static"
-    d.mkdir(parents=True, exist_ok=True)
-    with (d / "cf-pre.lock").open("a+b") as lock:
-        if not try_lock(lock):
-            log("otk pt cf-pre: каталог проверки занят; команда отменена")
-            return 2
-        return _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        with (d / "cf-pre.lock").open("a+b") as lock:
+            if not try_lock(lock):
+                log("otk pt cf-pre: каталог проверки занят; команда отменена")
+                return 2
+            return _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id)
+    except OSError as exc:
+        raise InfraError(f"Ошибка доступа к каталогу проверки {d}: {exc}") from exc
 
 
 def _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id):

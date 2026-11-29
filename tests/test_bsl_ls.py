@@ -63,6 +63,57 @@ class TestLayout(unittest.TestCase):
             _, problem = bsl_ls.critical_config(root / "missing", root / "config.json", root, {"SelfAssign"})
             self.assertIn("не найдена конфигурация jpackage", problem)
 
+    def test_level_filter_without_critical_rules_preserves_project_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "project.json"
+            original = '{"diagnostics": {"minimumLSPDiagnosticLevel": "Error"}}'
+            config.write_text(original, encoding="utf-8")
+
+            def analyze(exe, selected, work, timeout):
+                self.assertEqual(selected, config.resolve())
+                self.assertEqual(selected.read_text(encoding="utf-8"), original)
+                return diag_each(work), None
+
+            with mock.patch.object(bsl_ls, "_analyze", analyze):
+                _, info = bsl_ls.run(EXE, root, [{"path": "CommonModules/Test/Ext/Module.bsl"}],
+                                     lambda r: BEFORE if r.endswith(".bsl") else None,
+                                     lambda r: AFTER if r.endswith(".bsl") else None, config=config)
+            self.assertNotIn("error", info)
+            self.assertNotIn("criticalChecked", info)
+
+    def test_critical_level_filter_requires_full_severity_range(self):
+        for level in ("Error", "Warning", "Information", "Hint", "Unknown", None):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                launcher = root / "bsl-language-server.exe"
+                launcher.touch()
+                app = root / "app"
+                app.mkdir()
+                (app / "bsl-language-server.cfg").write_text("app.mainjar=$APPDIR/server.jar\n", encoding="utf-8")
+                schema = {"definitions": {"diagnosticParameters": {"properties": {"UsingModalWindows": {}}}}}
+                with zipfile.ZipFile(app / "server.jar", "w") as archive:
+                    archive.writestr("BOOT-INF/classes/com/github/_1c_syntax/bsl/"
+                                     "languageserver/configuration/schema.json", json.dumps(schema))
+                data = {"diagnostics": {"minimumLSPDiagnosticLevel": level,
+                                        "parameters": {"UsingModalWindows": False}}}
+                config = root / "project.json"
+                original = json.dumps(data)
+                config.write_text(original, encoding="utf-8")
+                entry = {"path": "CommonModules/Test/Ext/Module.bsl"}
+                with mock.patch.object(bsl_ls, "_analyze", side_effect=lambda e, c, w, t: (diag_each(w), None)) as run:
+                    _, info = bsl_ls.run(launcher, root, [entry], lambda r: BEFORE if r.endswith(".bsl") else None,
+                                         lambda r: AFTER if r.endswith(".bsl") else None,
+                                         config=config, critical_rules={"UsingModalWindows"})
+                self.assertEqual(config.read_text(encoding="utf-8"), original)
+                if level == "Hint":
+                    self.assertTrue(info.get("criticalChecked"), info)
+                    self.assertTrue(run.called)
+                else:
+                    self.assertIn("minimumLSPDiagnosticLevel", info["error"])
+                    self.assertNotIn("criticalChecked", info)
+                    run.assert_not_called()
+
     def test_help_dir_in_config(self):
         """Справка платформы передаётся BSL LS (v8platform.binPath): во встроенную конфигурацию и в копию
         проектной без своего ключа; проектная со своим ключом и запуск без справки — как есть."""
@@ -308,6 +359,25 @@ class TestLayout(unittest.TestCase):
 
 @unittest.skipUnless(EXE.exists(), "OTK_TEST_BSLLS не задана или файла нет")
 class TestBslLs(unittest.TestCase):
+    def test_critical_level_filter_native(self):
+        for level in ("Error", "Hint"):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config = root / "project.json"
+                config.write_text(json.dumps({"diagnostics": {"mode": "only", "minimumLSPDiagnosticLevel": level,
+                                                              "parameters": {"SelfAssign": True}}}), encoding="utf-8")
+                entry = {"path": "CommonModules/Test/Ext/Module.bsl"}
+                findings, info = bsl_ls.run(EXE, root, [entry], lambda r: BEFORE if r.endswith(".bsl") else None,
+                                            lambda r: AFTER if r.endswith(".bsl") else None,
+                                            config=config, critical_rules={"SelfAssign"})
+                if level == "Error":
+                    self.assertIn("minimumLSPDiagnosticLevel", info["error"])
+                    self.assertNotIn("criticalChecked", info)
+                else:
+                    self.assertTrue(info.get("criticalChecked"), info)
+                    self.assertEqual([f["criticalOrigins"]["bslls:SelfAssign"] for f in findings],
+                                     [["existing"], ["new"]])
+
     def test_only_new_diagnostics(self):
         tmp = Path(tempfile.mkdtemp(prefix="otk-bslls-"))
         try:

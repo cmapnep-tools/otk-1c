@@ -967,6 +967,11 @@ class TestHtml(unittest.TestCase):
         s = report.build({**PLAN, "queries": []}, {"findings": []}, None, {})
         self.assertEqual(report_html.html(s).count("<p>нет</p>"), 4)
 
+    def test_not_checked_file_without_line(self):
+        s = full_summary()
+        s["notChecked"].append({"what": "Проверка модуля", "reason": "нет ответа анализатора", "file": "src/M.bsl"})
+        self.assertIn("<code>src/M.bsl</code>", report_html.html(s))
+
     def test_write_and_open(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:

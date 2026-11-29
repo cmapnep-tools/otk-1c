@@ -76,7 +76,10 @@ def index_tree(repo, selected=None):
             if present:
                 # Renormalize forces Git to read tracked content, even when its
                 # cached stat matches. Deletions were applied to the same private index.
-                _git(repo, "--literal-pathspecs", "add", "--renormalize", "-u",
+                sparse_checkout = _git(repo, "config", "--bool", "--default=false", "--get", "core.sparseCheckout",
+                                       env=env) == "true"
+                sparse_args = ("--sparse",) if sparse_checkout else ()
+                _git(repo, "--literal-pathspecs", "add", *sparse_args, "--renormalize", "-u",
                      "--pathspec-from-file=-", "--pathspec-file-nul", data=tracked_paths, env=env)
             if new_paths:
                 _git(repo, "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul",
@@ -238,7 +241,7 @@ def validate_selection(repo, scope, selected):
             raise gitdiff.GitError(f"ожидается новый файл внутри источника: {name}")
         try:
             regular = _regular((repo / path).lstat())
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, NotADirectoryError) as exc:
             raise gitdiff.GitError(f"выбранный файл отсутствует: {name}") from exc
         if (not regular
                 or not (repo / path).resolve().is_relative_to((repo / scope).resolve())

@@ -222,11 +222,13 @@ def cmd_static(a):
           f"предупреждений {len(warns)}, зависимых модулей {len(deps)} -> {out}")
     for f in fails + warns:
         print(f"  {f['severity']:4} {src}/{f['module']}:{f['line']}: {f['message']}")
-    if plan.get("requireBslls") and verification.bslls_gaps(plan, result):
-        return 2
     if any(i.get("reasonCode") == "critical-rule-unchecked" for i in result.get("infra", [])):
         return 2
-    return 1 if fails else 0
+    if fails:
+        return 1
+    if plan.get("requireBslls") and verification.bslls_gaps(plan, result):
+        return 2
+    return 0
 
 
 def cmd_build(a):

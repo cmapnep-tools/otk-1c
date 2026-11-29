@@ -32,7 +32,7 @@ def _digest(root, dest=None):
             reparse = getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             if stat.S_ISLNK(attrs.st_mode) or reparse:
                 raise OSError(f"parent: unsupported link {rel}")
-            manifest.update(rel.as_posix().encode() + b"\0")
+            manifest.update(os.fsencode(rel.as_posix()) + b"\0")
             target = dest / rel if dest else None
             if stat.S_ISDIR(attrs.st_mode):
                 manifest.update(b"D")

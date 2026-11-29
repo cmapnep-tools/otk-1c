@@ -114,6 +114,20 @@ class TestSources(unittest.TestCase):
         self.assertEqual(error.exception.code, "input-changed")
         self.assertIn("no space", str(error.exception))
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux filesystem names")
+    def test_parent_snapshot_preserves_non_utf8_filename(self):
+        parent = self.tmp / "parent"
+        parent.mkdir()
+        name = os.fsdecode(b"extra-\xff.txt")
+        original = parent / name
+        original.write_bytes(b"initial")
+        with ExitStack() as leases:
+            mirror, digest = parent_input.capture(parent, leases)
+            self.assertEqual((mirror / name).read_bytes(), b"initial")
+            self.assertTrue(parent_input.matches(parent, digest))
+            original.write_bytes(b"changed")
+            self.assertFalse(parent_input.matches(parent, digest))
+
     def test_worktree_root_dump(self):
         """--worktree: незакоммиченная правка выгрузки в корне попадает в план."""
         r = self._repo()
