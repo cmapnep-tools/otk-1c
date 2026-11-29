@@ -148,7 +148,7 @@ def main(a):
     run_dir = workspace.run_dir(cfg, repo)
     dest = getattr(a, "artifacts", None)
     if a.action == "gate":
-        run_dir = workspace.new_run(cfg, repo)
+        run_dir = workspace.new_run(cfg, repo, parent=config.parent_dir(repo, cfg))
         base = a.base
         if not base and (target := pr_target()):
             base = ensure_base(repo, target, log)

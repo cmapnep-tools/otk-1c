@@ -185,10 +185,11 @@ def _write(path, text):
 
 def _uri_path(uri):
     p = unquote(uri)
-    for pre in ("file:///", "file://", "//?/", "\\\\?\\"):
+    for pre in ("file://", "//?/", "\\\\?\\"):
         if p.startswith(pre):
             p = p[len(pre):]
-    return p.replace("\\", "/")
+    p = p.replace("\\", "/")
+    return p[1:] if re.match(r"^/[A-Za-z]:/", p) else p
 
 
 def parse_sarif(report, root):
@@ -202,6 +203,10 @@ def parse_sarif(report, root):
         for r in run["results"]:
             loc = (r.get("locations") or [{}])[0].get("physicalLocation", {})
             path = _uri_path(loc.get("artifactLocation", {}).get("uri", ""))
+            # С -w анализатор может выдавать путь относительно workspace, а не source-dir.
+            # Без подтверждённой базы такого URI нельзя засчитывать обязательную проверку.
+            if not Path(path).is_absolute() and not re.match(r"^[A-Za-z]:/", path):
+                raise ValueError(f"SARIF: невозможно разрешить URI результата: {path!r}")
             if not path.lower().startswith(base):
                 continue
             out.setdefault(path[len(base):], []).append(
@@ -261,6 +266,37 @@ def configure_critical(data, rules, required, complete):
     return None
 
 
+def _has_profile_findings(after, selected, critical_rules, critical):
+    return any((d["code"] in critical_rules) == critical
+               for rel in selected for d in after.get(rel, []))
+
+
+def _analyze_profiles(exe, tree, selected, cfg_path, critical_cfg, cache, work, side,
+                      extension, parent, timeout, critical_rules, after):
+    ordinary_needed = (side == "after" or critical_cfg is None
+                       or _has_profile_findings(after, selected, critical_rules, False))
+    critical_needed = side == "after" or _has_profile_findings(after, selected, critical_rules, True)
+    found = {}
+    if ordinary_needed:
+        found, error = _analyze(exe, tree, selected, cfg_path, cache / side, work / ("out-" + side),
+                                extension, parent, timeout)
+        if error:
+            return None, error
+    if critical_cfg is None:
+        return found, None
+    critical = {}
+    if critical_needed:
+        critical, error = _analyze(exe, tree, selected, critical_cfg, cache / (side + "-critical"),
+                                   work / ("out-" + side + "-critical"), extension, parent, timeout)
+        if error:
+            return None, f"критический профиль: {error}"
+    merged = {}
+    for rel in found.keys() | critical.keys():
+        merged[rel] = ([d for d in found.get(rel, []) if d["code"] not in critical_rules]
+                       + [d for d in critical.get(rel, []) if d["code"] in critical_rules])
+    return merged, None
+
+
 def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo, lay=layout.DESIGNER,
         extension=None, parent=None, excluded=None, critical_rules=()):
     """root — дерево проверяемой редакции (каталог выгрузки), modules — изменённые модули плана, read_base /
@@ -284,12 +320,23 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
         return [], {"error": problem}
     cfg_path = work / "bsl-analyzer.toml"
     cfg_path.write_text(dump_toml(data) + "\n", encoding="utf-8")
+    critical_cfg = None
+    if critical_rules and "baseline" in data.get("diagnostics", {}):
+        # Ordinary diagnostics retain the native baseline; the mandatory profile
+        # bypasses it and contributes only the explicitly selected critical rules.
+        critical_data = {**data, "diagnostics": dict(data["diagnostics"])}
+        critical_data["diagnostics"].pop("baseline")
+        critical_cfg = work / "bsl-analyzer-critical.toml"
+        critical_cfg.write_text(dump_toml(critical_data) + "\n", encoding="utf-8")
     key = hashlib.sha1(str(Path(root).resolve()).lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
     cache = Path(cache_dir) / "bsla" / key
     timeout = int(env.get("bslAnalyzerTimeout") or TIMEOUT)
     rels = [m["path"] for m in modules]
-    after, error = _analyze(exe, root, rels, cfg_path, cache / "after", work / "out-after", extension, parent,
-                            timeout)
+    def analyze(tree, selected, side, after=None):
+        return _analyze_profiles(exe, tree, selected, cfg_path, critical_cfg, cache, work, side,
+                                 extension, parent, timeout, critical_rules, after)
+
+    after, error = analyze(root, rels, "after")
     info = {"modules": len(modules), "config": sources}
     if error:
         info["error"] = error
@@ -310,8 +357,7 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
                     _write(mroot / rel, texts[rel])
             had = [r for r in rels if texts.get(r) is not None]
             if had:
-                before, error = _analyze(exe, mroot, had, cfg_path, cache / "before", work / "out-before",
-                                         extension, parent, timeout)
+                before, error = analyze(mroot, had, "before", after)
                 if error:
                     info["error"] = f"редакция «до»: {error}"
                     return [], info

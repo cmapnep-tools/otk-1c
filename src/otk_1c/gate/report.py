@@ -753,8 +753,11 @@ def doc_link(code):
 
 
 def finding_place(f):
-    """Место находки: место Конфигуратора, иначе файл:строка, иначе объект или «без модуля»."""
-    return f.get("place") or (f"{f['file']}:{f['line']}" if f.get("file") else f.get("object") or "без модуля")
+    """Место находки: место Конфигуратора, файл с необязательной строкой или объект."""
+    file = f.get("file")
+    if file and f.get("line") is not None:
+        file = f"{file}:{f['line']}"
+    return f.get("place") or file or f.get("object") or "без модуля"
 
 
 def _finding_line(f, with_code=True):
@@ -896,7 +899,7 @@ def markdown(summary):
     if not warnings:
         lines.append("нет")
     lines += ["", f"## Не проверено ({len(summary['notChecked'])})"]
-    lines += [f"- {i['what']}" + (f": `{i['file']}:{i['line']}`" if i.get("file") else "") + f" — {i['reason']}"
+    lines += [f"- {i['what']}" + (f": `{finding_place(i)}`" if i.get("file") else "") + f" — {i['reason']}"
               + (f"; закроет: {needs_text(i['needs'])}" if i.get("needs") else "")
               for i in summary["notChecked"]] or ["нет"]
     lines += ["", f"## Не покрыто этим прогоном ({len(summary['uncovered'])})"]

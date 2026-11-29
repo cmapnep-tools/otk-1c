@@ -129,7 +129,7 @@ def run(repo, lines, log=print, gate=None):
     for ref, base, head in todo:
         log(f"otk pre-push: {ref} {base[:10]}..{head[:10]}")
         try:
-            run_dir = workspace.new_run(cfg, repo)
+            run_dir = workspace.new_run(cfg, repo, parent=config.parent_dir(repo, cfg))
             opts = pipeline.GateOptions(base, head, static_only=hs["mode"] == "static",
                                         fast=hs["fast"])
             summary = gate(repo, cfg, run_dir, opts, log=log)

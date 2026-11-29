@@ -22,7 +22,6 @@ Platform Tools на ненулевой код `post` не реагирует (т
 import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -45,41 +44,58 @@ KEYS = ("ibconnection", "db-user", "db-pwd", "v8version")
 def parse_args(args_line, cwd):
     """Соединение из строки аргументов vrunner: ключи --ibconnection/--db-user/... и файл --settings.
     Возвращает {ibconnection, db-user, db-pwd, v8version, updatedb, extension}."""
-    try:
-        tokens = shlex.split(args_line or "", posix=False)
-    except ValueError:
-        tokens = (args_line or "").split()
-    tokens = [t.strip('"') for t in tokens]
-    # vanessa-runner 2: compileext … --updatedb; vanessa-runner 3: cfe load … (обновление БД по умолчанию,
-    # «Только загрузить» — --no-update-db)
-    v3_load = tokens[:2] in (["cfe", "load"], ["cf", "load"])
-    out = {"updatedb": "--updatedb" in tokens or tokens[:2] == ["infobase", "update"]
-           or (v3_load and "--no-update-db" not in tokens)}
-    settings = None
-    for i, tok in enumerate(tokens):
-        key, _, inline = tok.partition("=")
-        value = inline or (tokens[i + 1] if i + 1 < len(tokens) else None)
-        if key == "--settings":
-            settings = value
-        elif key.lstrip("-") in KEYS and key.startswith("--"):
-            out[key.lstrip("-")] = value
-    if "--extension-name" in tokens:
-        i = tokens.index("--extension-name")
-        out["extension"] = tokens[i + 1] if i + 1 < len(tokens) else None
-    elif len(tokens) >= 3 and tokens[0] == "compileext":
-        out["extension"] = tokens[2]
-    # PlatformTools joins argv with spaces. v2 nests the Designer options in --additional.
-    raw = args_line or ""
+    def split(line):
+        lexer = shlex.shlex(line or "", posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        lexer.quotes = '"'
+        lexer.escape = ""  # Windows paths retain their backslashes.
+        try:
+            return list(lexer)
+        except ValueError:
+            return (line or "").split()
 
-    def option(pattern):
-        m = re.search(r'(?:^|[\s"])' + pattern + r'(?:=|\s+)(?:"([^"]+)"|([^"\s]+))', raw, re.I)
-        return (m[1] or m[2]) if m else None
+    def options(tokens, valued):
+        parsed, positional = {}, []
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            key, sep, value = token.partition("=")
+            key = key.lower()
+            if key in valued:
+                if not sep:
+                    i += 1
+                    value = tokens[i] if i < len(tokens) else None
+                parsed[key] = value
+            elif token.startswith("--"):
+                parsed[key] = value if sep else True
+            else:
+                positional.append(token)
+            i += 1
+        return parsed, positional
 
-    if list_path := option(r"(?:--list|-listFile)"):
+    tokens = split(args_line)
+    valued = {"--" + key for key in KEYS} | {
+        "--settings", "--extension-name", "--additional", "--list", "--src", "--target"}
+    top, positional = options(tokens, valued)
+    v3_load = positional[:2] in (["cfe", "load"], ["cf", "load"])
+    out = {"updatedb": "--updatedb" in top or positional[:2] == ["infobase", "update"]
+           or (v3_load and "--no-update-db" not in top)}
+    for key in KEYS:
+        if "--" + key in top:
+            out[key] = top["--" + key]
+    settings = top.get("--settings")
+    if "--extension-name" in top:
+        out["extension"] = top["--extension-name"]
+    elif len(positional) >= 3 and positional[0] == "compileext":
+        out["extension"] = positional[2]
+    # Designer options belong only to the explicit nested --additional argument.
+    designer, _ = options(split(top.get("--additional")), {"-listfile", "/loadconfigfromfiles"})
+    if list_path := top.get("--list") or designer.get("-listfile"):
         out["listFile"] = str(Path(cwd) / list_path)
-    source = option(r"(?:--src|/LoadConfigFromFiles)")
-    if not source and "cf" in tokens and "load" in tokens and tokens.index("load") == tokens.index("cf") + 1:
-        source = tokens[-1]
+    source = top.get("--src") or designer.get("/loadconfigfromfiles")
+    if not source and positional[:2] == ["cf", "load"] and len(positional) >= 3:
+        source = positional[-1]
     if source:
         out["loadSource"] = str(Path(cwd) / source)
     if settings:

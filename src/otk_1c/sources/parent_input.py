@@ -8,6 +8,15 @@ from pathlib import Path
 from ..errors import InfraError
 
 
+def check_output(root, *paths):
+    if root is None:
+        return
+    parent = root.resolve()
+    if any(path.resolve().is_relative_to(parent) for path in paths):
+        raise InfraError("Каталог прогона и environment.runDir должны быть вне выгрузки parent",
+                         code="config-invalid")
+
+
 def _raise(error):
     raise error
 
@@ -47,8 +56,8 @@ def _digest(root, dest=None):
 
 
 def capture(root, leases):
-    mirror = Path(leases.enter_context(tempfile.TemporaryDirectory(prefix="otk-parent-")))
     try:
+        mirror = Path(leases.enter_context(tempfile.TemporaryDirectory(prefix="otk-parent-")))
         if mirror.resolve().is_relative_to(root.resolve()):
             raise OSError("temporary directory inside parent")
         return mirror, _digest(root, mirror)

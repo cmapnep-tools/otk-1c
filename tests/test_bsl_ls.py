@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -34,6 +35,34 @@ def diag_each(work):
 
 
 class TestLayout(unittest.TestCase):
+    def test_critical_jpackage_layouts(self):
+        for linux in (False, True):
+            with self.subTest(linux=linux), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                launcher = root / "bin" / "bsl-language-server" if linux else root / "bsl-language-server.exe"
+                launcher.parent.mkdir(parents=True, exist_ok=True)
+                launcher.touch()
+                app = root / "lib/app" if linux else root / "app"
+                app.mkdir(parents=True)
+                (app / "bsl-language-server.cfg").write_text("app.mainjar=$APPDIR/server.jar\n", encoding="utf-8")
+                schema = {"definitions": {"diagnosticParameters": {"properties": {"SelfAssign": {}}}}}
+                with zipfile.ZipFile(app / "server.jar", "w") as archive:
+                    archive.writestr("BOOT-INF/classes/com/github/_1c_syntax/bsl/"
+                                     "languageserver/configuration/schema.json", json.dumps(schema))
+                config = root / "config.json"
+                config.write_text('{"diagnostics": {"parameters": {"SelfAssign": false}}}', encoding="utf-8")
+                selected, problem = bsl_ls.critical_config(launcher, config, root, {"SelfAssign"})
+                self.assertIsNone(problem)
+                self.assertTrue(json.loads(selected.read_text())["diagnostics"]["parameters"]["SelfAssign"])
+                _, problem = bsl_ls.critical_config(launcher, config, root, {"UnknownRule"})
+                self.assertIn("неизвестные правила UnknownRule", problem)
+
+    def test_critical_missing_jpackage_is_readable_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, problem = bsl_ls.critical_config(root / "missing", root / "config.json", root, {"SelfAssign"})
+            self.assertIn("не найдена конфигурация jpackage", problem)
+
     def test_help_dir_in_config(self):
         """Справка платформы передаётся BSL LS (v8platform.binPath): во встроенную конфигурацию и в копию
         проектной без своего ключа; проектная со своим ключом и запуск без справки — как есть."""

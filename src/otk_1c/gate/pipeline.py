@@ -332,11 +332,14 @@ class GateOptions:
 
 def gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log = print) -> dict[str, Any]:
     """Вся проверка: collect -> static -> build/run -> [designer] -> сводка. Возвращает сводку (code — код выхода)."""
+    parent = config.parent_dir(repo, cfg, opts.parent)
+    if parent is not None:
+        parent_input.check_output(parent, run_dir, workspace.run_dir(cfg, repo))
     measure_checkout = opts.staged or opts.managed_checkout or opts.exclusive_checkout
     token = workspace.materialization_times.set([] if measure_checkout else None)
     try:
         with ExitStack() as leases:
-            summary = _gate_run(repo, cfg, run_dir, opts, log, leases)
+            summary = _gate_run(repo, cfg, run_dir, opts, log, leases, parent)
     finally:
         # Отчёты хранят строки исходников; исходное дерево можно восстановить из headSha плана.
         # Оно принадлежит только этому прогону, общий кеш индекса остаётся на месте.
@@ -346,13 +349,12 @@ def gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model
     return summary
 
 
-def _capture_parent(repo: Path, cfg: dict, opts: GateOptions, leases: ExitStack) -> tuple[
+def _capture_parent(repo: Path, cfg: dict, root: Path | None, opts: GateOptions, leases: ExitStack) -> tuple[
         Callable[[], bool] | None, str | None, GateOptions]:
-    original = {**cfg, "project": dict(cfg["project"])}
-    override = opts.parent
-    root = config.parent_dir(repo, original, override)
     if root is None:
         return None, None, opts
+    original = {**cfg, "project": dict(cfg["project"])}
+    override = opts.parent
     mirror, digest = parent_input.capture(root, leases)
     cfg["project"]["parent"] = str(mirror)
 
@@ -366,8 +368,7 @@ def _capture_parent(repo: Path, cfg: dict, opts: GateOptions, leases: ExitStack)
 
 
 def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log,
-              leases: ExitStack) -> dict[str, Any]:
-    run_dir.mkdir(parents=True, exist_ok=True)
+              leases: ExitStack, parent: Path | None) -> dict[str, Any]:
     if opts.strict_ci and opts.static_only:
         raise InfraError("--strict-ci требует полного gate", code="config-invalid")
     days = opts.history_days if opts.history_days is not None else cfg.get("history", {}).get("days")
@@ -376,11 +377,12 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
             raise InfraError("История требует Git-снимок", code="config-invalid")
         if type(days) is not int or days < 1:
             raise InfraError("history.days должен быть положительным целым", code="config-invalid")
+    cfg = {**cfg, "project": dict(cfg["project"])}
+    parent_check, parent_digest, opts = _capture_parent(repo, cfg, parent, opts, leases)
+    run_dir.mkdir(parents=True, exist_ok=True)
     vendor_prep = vendor_mod.prepare(cfg, run_dir, log=log) if opts.vendor else None
     if vendor_prep:
         opts = dataclasses.replace(opts, head_dir=str(vendor_prep["head"]), base_dir=str(vendor_prep["base"]))
-    cfg = {**cfg, "project": dict(cfg["project"])}
-    parent_check, parent_digest, opts = _capture_parent(repo, cfg, opts, leases)
     gate = checks.Gate(cfg)
     timings: dict[str, float] = {}
     plan, plan_path = _plan_step(repo, cfg, run_dir, opts, gate, vendor_prep, timings, log,
@@ -394,7 +396,7 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
     if opts.exclusive_checkout and not (opts.head_dir or opts.vendor or config.parent_dir(repo, cfg, opts.parent)):
         admitted = checkout.admit(repo, plan, run_dir, workspace.run_dir(cfg, repo) / "cache")
     if opts.managed_checkout:
-        slot = leases.enter_context(managed.lease(repo, plan, run_dir, cfg))
+        slot = leases.enter_context(managed.lease(repo, cfg))
         if admitted is None and not config.parent_dir(repo, cfg, opts.parent):
             admitted = managed.prepare(repo, plan, run_dir, slot)
     if opts.exclusive_checkout or opts.managed_checkout:
@@ -409,7 +411,7 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
         verify_worktree = opts.verify_worktree or opts.managed_checkout or opts.exclusive_checkout or opts.include_new
         if opts.staged or (opts.worktree and verify_worktree):
             try:
-                current = checkout.index_tree(repo, opts.include_new if opts.worktree else None, plan["source"])
+                current = checkout.index_tree(repo, opts.include_new if opts.worktree else None)
                 stale |= current != gitdiff.git(repo, "rev-parse", plan["headSha"] + "^{tree}").strip()
                 if opts.staged:
                     stale |= _optional_rev(repo, "HEAD") != _optional_rev(repo, plan["headSha"] + "^")
@@ -504,12 +506,10 @@ def _optional_rev(repo: Path, ref: str) -> str:
 def _gate_head(repo: Path, opts: GateOptions, project: dict) -> str:
     if opts.staged or opts.worktree:
         parent = _optional_rev(repo, "HEAD") if opts.staged else gitdiff.rev(repo, "HEAD")
-        scope = "."
-        if opts.worktree:
+        if opts.worktree and opts.include_new:
             _, scope, _ = git_plan_source(repo, parent, project, opts.source)
-            if opts.include_new:
-                checkout.validate_selection(repo, scope, opts.include_new)
-        tree = checkout.index_tree(repo, opts.include_new if opts.worktree else None, scope)
+            checkout.validate_selection(repo, scope, opts.include_new)
+        tree = checkout.index_tree(repo, opts.include_new if opts.worktree else None)
         return checkout.snapshot(repo, tree, parent)
     return opts.head
 

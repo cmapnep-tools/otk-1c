@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
-from . import gitdiff, layout
+from . import gitdiff, layout, parent_input
 
 
 class Admission(Protocol):
@@ -26,7 +26,8 @@ class Admission(Protocol):
 
 
 MAX_PATH = 260                  # предел длины пути Windows без LongPathsEnabled
-TREE_SHA = 12                   # каталог редакции — trees/<начало sha>: длинные пути выгрузки ERP и так у предела
+TREE_SHA = 12                   # короткий ключ из-за ограничения путей Windows
+TREE_LAYOUT = "g3"               # отдельное дерево для извлечения канонических Git blobs
 _warned_inside = set()
 
 if os.name == "nt":
@@ -46,9 +47,10 @@ def run_dir(cfg, repo):
     return base / f"{path.name}-{key}"
 
 
-def new_run(cfg, repo):
+def new_run(cfg, repo, *, parent: Path | None = None):
     """Атомарно выделить короткий каталог gate; незавершённые прогоны тоже сохраняются."""
     root = run_dir(cfg, repo)
+    parent_input.check_output(parent, root)
     root.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="r", dir=root))
     (run / ".otk-run").touch()
@@ -95,6 +97,10 @@ def _warn_inside(base, repo):
 materialization_times: ContextVar[list[float] | None] = ContextVar("materialization_times", default=None)
 
 
+def tree_path(trees_dir, sha):
+    return Path(trees_dir) / f"{TREE_LAYOUT}-{sha[:TREE_SHA]}"
+
+
 def materialize(repo, sha, src, trees_dir):
     times = materialization_times.get()
     if times is None:
@@ -118,7 +124,7 @@ def _materialize(repo, sha, src, trees_dir):
     rel = PurePosixPath(Path(src).as_posix())
     if Path(src).anchor or rel.is_absolute() or ".." in rel.parts:
         raise gitdiff.GitError(f"источник {src}: нужен относительный путь внутри репозитория")
-    target = Path(trees_dir) / sha[:TREE_SHA]
+    target = tree_path(trees_dir, sha)
     done = done_marker(target, src)
     try:
         ready = _covered(target, rel) and layout.detect(target / src)
@@ -447,8 +453,8 @@ def _resolve_link_target(target: Path, root: Path, dest: Path) -> None:
 
 
 def done_marker(target, src):
-    """Маркер готовности источника src в дереве редакции target: <начало sha>-<хеш src>.done рядом с деревом."""
-    identity = f"canonical-git-blobs-v3:{Path(src).as_posix()}".encode("utf-8")
+    """Маркер готовности источника src рядом с каталогом редакции."""
+    identity = Path(src).as_posix().encode("utf-8")
     key = hashlib.sha1(identity, usedforsecurity=False).hexdigest()
     return target.with_name(f"{target.name}-{key}.done")
 

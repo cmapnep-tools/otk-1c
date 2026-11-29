@@ -61,6 +61,30 @@ class PtArgsTest(unittest.TestCase):
         self.assertTrue(platform_tools.parse_args(r"infobase update --target main --ibconnection /FC:\Демо",
                                                   self.tmp)["updatedb"])
 
+    def test_option_text_in_value_is_not_a_top_level_argument(self):
+        for value in ("--list ignored.txt", "--src ignored", "-listFile ignored.txt",
+                      "/LoadConfigFromFiles ignored", "--no-update-db", "--extension-name ignored"):
+            for assignment in (f'--db-pwd "{value}"', f'--db-pwd="{value}"'):
+                with self.subTest(assignment=assignment):
+                    c = platform_tools.parse_args(f'cf load {assignment} src/cf', self.tmp)
+                    self.assertEqual(c["db-pwd"], value)
+                    self.assertTrue(c["updatedb"])
+                    self.assertNotIn("listFile", c)
+                    self.assertNotIn("extension", c)
+                    self.assertEqual(Path(c["loadSource"]), self.tmp / "src/cf")
+
+    def test_explicit_designer_options_and_windows_paths(self):
+        args = (r'cf load --db-pwd "--list ignored.txt" --src "C:\Source Files\cf" '
+                r'--list="C:\Lists\objects.txt"')
+        c = platform_tools.parse_args(args, self.tmp)
+        self.assertEqual(Path(c["loadSource"]), self.tmp / r"C:\Source Files\cf")
+        self.assertEqual(Path(c["listFile"]), self.tmp / r"C:\Lists\objects.txt")
+        c = platform_tools.parse_args(
+            'designer --db-pwd "-listFile ignored.txt" '
+            '--additional "/LoadConfigFromFiles src/cf -listFile actual.txt"', self.tmp)
+        self.assertEqual(Path(c["listFile"]), self.tmp / "actual.txt")
+        self.assertEqual(Path(c["loadSource"]), self.tmp / "src/cf")
+
     def test_configuration_hooks_skip_extension_project(self):
         """Команды основной конфигурации у проекта-расширения не проверяются: его код — в расширении."""
         logs = []

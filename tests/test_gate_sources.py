@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from argparse import Namespace
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
@@ -19,7 +20,7 @@ from otk_1c import config
 from otk_1c.errors import InfraError
 from otk_1c.gate import collect, pipeline, report
 from otk_1c.probes import build, platform
-from otk_1c.sources import gitdiff, revision, workspace
+from otk_1c.sources import gitdiff, parent_input, revision, workspace
 from test_collect import BASE_MODULE, CONFIG, FLAGS, HEAD_MODULE, run, write
 from test_dirdiff import FakePlatform
 
@@ -83,6 +84,35 @@ class TestSources(unittest.TestCase):
         self.assertEqual((cfg["project"]["source"], cfg["project"].get("sourceDetected")), (".", True))
         (r / "otk.toml").write_text('[project]\nsource = "src/cf"\n', encoding="utf-8")
         self.assertEqual(config.load(r)["project"]["source"], "src/cf")      # задан явно — не подменяется
+
+    def test_run_outputs_outside_parent(self):
+        repo = self._repo()
+        cfg = config.load(repo)
+        parent = self.tmp / "parent"
+        write(parent, "Configuration.xml", CONFIG)
+        cfg["project"]["parent"] = str(parent)
+        cfg["environment"]["runDir"] = str(parent / "runs")
+        with self.assertRaises(InfraError) as error:
+            workspace.new_run(cfg, repo, parent=config.parent_dir(repo, cfg))
+        self.assertEqual(error.exception.code, "config-invalid")
+        self.assertFalse((parent / "runs").exists())
+
+        cfg["environment"]["runDir"] = str(self.tmp / "runs")
+        run_dir = parent / "direct"
+        write(run_dir, "trees/sentinel.txt", "keep")
+        with self.assertRaises(InfraError) as error:
+            pipeline.gate_run(repo, cfg, run_dir, pipeline.GateOptions("HEAD"))
+        self.assertEqual(error.exception.code, "config-invalid")
+        self.assertEqual((run_dir / "trees/sentinel.txt").read_text(encoding="utf-8-sig"), "keep")
+
+    def test_parent_snapshot_temp_directory_failure(self):
+        with ExitStack() as leases, mock.patch.object(
+            parent_input.tempfile, "TemporaryDirectory", side_effect=OSError(errno.ENOSPC, "no space")
+        ):
+            with self.assertRaises(InfraError) as error:
+                parent_input.capture(self.tmp, leases)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("no space", str(error.exception))
 
     def test_worktree_root_dump(self):
         """--worktree: незакоммиченная правка выгрузки в корне попадает в план."""
@@ -294,7 +324,8 @@ class TestSources(unittest.TestCase):
 
                 (run_dir / "otk.json").write_text(json.dumps(plan), encoding="utf-8")
                 self._assert_snapshot(repo, plan, run_dir, expected)
-                self.assertEqual((stale / rel).read_bytes(), (repo / rel).read_bytes())
+                current = workspace.tree_path(run_dir / "trees", sha)
+                self.assertEqual((current / rel).read_bytes(), (repo / rel).read_bytes())
 
     @unittest.skipUnless(os.name == "nt", "Windows resolves Git paths without regard to case")
     def test_snapshot_rejects_case_colliding_git_paths(self):
@@ -316,7 +347,7 @@ class TestSources(unittest.TestCase):
         for stale in (False, True):
             with self.subTest(stale=stale):
                 trees = self.tmp / ("stale" if stale else "fresh")
-                target = trees / sha[:workspace.TREE_SHA]
+                target = workspace.tree_path(trees, sha)
                 if stale:
                     write(target, "Configuration.xml", CONFIG)
                     write(target, "A.bsl", "second")
@@ -630,11 +661,15 @@ class TestSources(unittest.TestCase):
             workspace.materialize(r, "0" * 40, ".", self.tmp / "trees")
 
     def test_tree_dir_short_sha(self):
-        """Каталог редакции — начало sha: путь выгрузки ERP короче на 28 символов."""
+        """Короткий ключ содержит версию извлечения, прежнее дерево не переиспользуется."""
         r = self._repo()
         sha = gitdiff.rev(r, "HEAD")
-        target = workspace.materialize(r, sha, ".", self.tmp / "trees")
-        self.assertEqual(target, self.tmp / "trees" / sha[:workspace.TREE_SHA])
+        trees = self.tmp / "trees"
+        legacy = trees / sha[:workspace.TREE_SHA]
+        write(legacy, "obsolete.bsl", "legacy")
+        target = workspace.materialize(r, sha, ".", trees)
+        self.assertEqual(target, trees / f"g3-{sha[:workspace.TREE_SHA]}")
+        self.assertFalse((target / "obsolete.bsl").exists())
         self.assertTrue((target / "CommonModules/М/Ext/Module.bsl").is_file())
         # остаток неудачного извлечения без маркера не принимается за готовое дерево
         workspace.done_marker(target, ".").unlink()
@@ -731,7 +766,7 @@ class TestSources(unittest.TestCase):
         вызов принял бы неполное дерево за готовое."""
         trees = self.tmp / "trees"
         trees.mkdir()
-        target = trees / ("0" * workspace.TREE_SHA)
+        target = workspace.tree_path(trees, "0" * 40)
         parent = workspace.done_marker(target, "src/A ")
         parent.write_text("src/A ", encoding="utf-8")
         sibling = workspace.done_marker(target, "src/B")
@@ -746,7 +781,7 @@ class TestSources(unittest.TestCase):
         содержать). Такой маркер — как отсутствующий."""
         trees = self.tmp / "trees"
         trees.mkdir()
-        target = trees / ("0" * workspace.TREE_SHA)
+        target = workspace.tree_path(trees, "0" * 40)
         workspace.done_marker(target, "src\n").write_bytes(b"src\r\n")
         self.assertFalse(workspace._covered(target, PurePosixPath("src\n")))
 
@@ -769,7 +804,7 @@ class TestSources(unittest.TestCase):
 
         def assert_markers_honest(trees, steps):
             """Маркер стоит только на полностью извлечённом источнике: свой и объемлющий (src в маркере)."""
-            target = trees / sha[:workspace.TREE_SHA]
+            target = workspace.tree_path(trees, sha)
             have = files(target) if target.is_dir() else set()
             for s in steps:
                 if workspace.done_marker(target, s).is_file():
@@ -797,7 +832,7 @@ class TestSources(unittest.TestCase):
                         except gitdiff.GitError:
                             pass                            # понятная ошибка; любая другая — провал теста
                     assert_markers_honest(trees, steps)
-                    target = trees / sha[:workspace.TREE_SHA]
+                    target = workspace.tree_path(trees, sha)
                     for k, s in enumerate(steps):           # следующий прогон: каждый шаг не портит прежние
                         workspace.materialize(r, sha, s, trees)
                         have = files(target)
@@ -834,7 +869,7 @@ class TestSources(unittest.TestCase):
         with mock.patch.object(workspace, "_extract_blobs", side_effect=failure):
             with self.assertRaisesRegex(gitdiff.GitError, r"извлечение редакции .+ символов: .+OTK_RUN_DIR"):
                 workspace.materialize(r, sha, ".", self.tmp / "trees")
-        self.assertFalse(workspace.done_marker(self.tmp / "trees" / sha[:workspace.TREE_SHA], ".").exists())
+        self.assertFalse(workspace.done_marker(workspace.tree_path(self.tmp / "trees", sha), ".").exists())
         self.assertEqual(workspace._long_path_hint(OSError(errno.EACCES, "denied", "C:/x"), "C:/x"), "")
 
     def test_extract_rejected_not_marked_done(self):
@@ -846,7 +881,7 @@ class TestSources(unittest.TestCase):
         run(r, "update-index", "--add", "--cacheinfo", f"120000,{oid},external-link")
         run(r, "commit", "-q", "-m", "external link")
         sha = gitdiff.rev(r, "HEAD")
-        target = self.tmp / "trees" / sha[:workspace.TREE_SHA]
+        target = workspace.tree_path(self.tmp / "trees", sha)
         with self.assertRaisesRegex(gitdiff.GitError, "извлечение редакции .+ссылка за пределы дерева"):
             workspace.materialize(r, sha, ".", self.tmp / "trees")
         self.assertFalse(workspace.done_marker(target, ".").exists())
@@ -854,7 +889,7 @@ class TestSources(unittest.TestCase):
     def test_extract_symlink_loop_error(self):
         r = self._repo()
         sha = gitdiff.rev(r, "HEAD")
-        target = self.tmp / "trees" / sha[:workspace.TREE_SHA]
+        target = workspace.tree_path(self.tmp / "trees", sha)
         with mock.patch.object(workspace.Path, "resolve", side_effect=RuntimeError("Symlink loop")):
             with self.assertRaisesRegex(gitdiff.GitError, "извлечение редакции .+цикл ссылок"):
                 workspace.materialize(r, sha, ".", self.tmp / "trees")
@@ -976,7 +1011,7 @@ class TestSources(unittest.TestCase):
             with self.assertRaisesRegex(gitdiff.GitError, "цикл ссылок"):
                 workspace.materialize(r, sha, ".", trees)
         create.assert_not_called()
-        self.assertFalse(workspace.done_marker(trees / sha[:workspace.TREE_SHA], ".").exists())
+        self.assertFalse(workspace.done_marker(workspace.tree_path(trees, sha), ".").exists())
 
     def test_tree_dir_mkdir_error(self):
         """Не создался сам каталог редакции — GitError с подсказкой, а не трассировка."""

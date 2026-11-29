@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,28 +13,28 @@ from . import gitdiff
 from .git_source import GitSource
 
 
-def _git(repo, *args, env=None, data=b""):
+def _git_bytes(repo, *args, env=None, data=b""):
     proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args],
                           capture_output=True, input=data, env=env)
     if proc.returncode:
         raise gitdiff.GitError(proc.stderr.decode("utf-8", "replace").strip())
-    return proc.stdout.strip().decode("ascii")
+    return proc.stdout
 
 
-def _check_working_inputs(repo, scope, selected, env):
-    paths = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "ls-files", "-z",
-                                     "--", scope], env=env)
-    paths += b"".join(os.fsencode(name) + b"\0" for name in selected)
+def _git(repo, *args, env=None, data=b""):
+    return _git_bytes(repo, *args, env=env, data=data).strip().decode("ascii")
+
+
+def _check_working_inputs(repo, paths, env):
     if paths:
-        attrs = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "check-attr",
-                                         "--stdin", "-z", "filter", "working-tree-encoding", "ident"],
-                                        input=paths, env=env).removesuffix(b"\0").split(b"\0")
+        attrs = _git_bytes(repo, "check-attr", "--stdin", "-z", "filter", "working-tree-encoding", "ident",
+                           data=paths, env=env).removesuffix(b"\0").split(b"\0")
         for path, attr, value in zip(attrs[::3], attrs[1::3], attrs[2::3], strict=True):
             if value not in (b"unspecified", b"unset"):
                 raise gitdiff.GitError(f"{os.fsdecode(path)}: unsupported Git attribute {os.fsdecode(attr)}")
 
 
-def index_tree(repo, selected=None, scope="."):
+def index_tree(repo, selected=None):
     """Copy the caller's actual index, including its partially staged entries."""
     with tempfile.TemporaryDirectory() as tmp:
         private = Path(tmp) / "index"
@@ -43,23 +44,43 @@ def index_tree(repo, selected=None, scope="."):
             shutil.copy2(index, private)
         env = {**os.environ, "GIT_INDEX_FILE": str(private)}
         if selected is not None:
-            _check_working_inputs(repo, scope, selected, env)
-            flags = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo),
-                                             "ls-files", "-v", "-z"], env=env)
+            listing = _git_bytes(repo, "ls-files", "-v", "--stage", "-z", env=env).removesuffix(b"\0")
+            entries = [entry.split(b"\t", 1) for entry in listing.split(b"\0")] if listing else []
+            new_paths = b"".join(os.fsencode(name) + b"\0" for name in selected)
             for option, names in (
-                ("--no-assume-unchanged", [e[2:] for e in flags.split(b"\0") if e[:1].islower()]),
-                ("--no-skip-worktree", [e[2:] for e in flags.split(b"\0") if e[:1].upper() == b"S"]),
+                ("--no-assume-unchanged", [name for meta, name in entries if meta[:1].islower()]),
+                ("--no-skip-worktree", [name for meta, name in entries if meta[:1].upper() == b"S"]),
             ):
                 if option == "--no-skip-worktree" and any(
                         not os.path.lexists(repo / os.fsdecode(name)) for name in names):
                     raise gitdiff.GitError("incomplete sparse checkout")
                 if names:
                     _git(repo, "update-index", option, "-z", "--stdin", env=env, data=b"\0".join(names) + b"\0")
-            _git(repo, "add", "-u", "--", ".", env=env)
-            if selected:
-                paths = b"".join(name.encode("utf-8") + b"\0" for name in selected)
+            present = []
+            missing = []
+            for meta, name in entries:
+                try:
+                    mode = (repo / os.fsdecode(name)).lstat().st_mode
+                except (FileNotFoundError, NotADirectoryError):
+                    missing.append(name)
+                    continue
+                if stat.S_ISDIR(mode) and meta[2:8] != b"160000":
+                    missing.append(name)
+                else:
+                    present.append(name)
+            tracked_paths = b"".join(name + b"\0" for name in present)
+            _check_working_inputs(repo, tracked_paths + new_paths, env)
+            if missing:
+                _git(repo, "update-index", "--force-remove", "-z", "--stdin", env=env,
+                     data=b"\0".join(missing) + b"\0")
+            if present:
+                # Renormalize forces Git to read tracked content, even when its
+                # cached stat matches. Deletions were applied to the same private index.
+                _git(repo, "--literal-pathspecs", "add", "--renormalize", "-u",
+                     "--pathspec-from-file=-", "--pathspec-file-nul", data=tracked_paths, env=env)
+            if new_paths:
                 _git(repo, "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul",
-                     data=paths, env=env)
+                     data=new_paths, env=env)
         return _git(repo, "write-tree", env=env)
 
 
@@ -77,7 +98,7 @@ def _directory(path):
     return stat.S_ISDIR(st.st_mode) and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
-if os.name == "nt":
+if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
@@ -213,8 +234,13 @@ def validate_selection(repo, scope, selected):
     for name in selected:
         path = Path(name)
         if (path.anchor or ".." in path.parts or not path.is_relative_to(Path(scope))
-                or not _regular((repo / path).lstat())
+                or name != path.as_posix()):
+            raise gitdiff.GitError(f"ожидается новый файл внутри источника: {name}")
+        try:
+            regular = _regular((repo / path).lstat())
+        except FileNotFoundError as exc:
+            raise gitdiff.GitError(f"выбранный файл отсутствует: {name}") from exc
+        if (not regular
                 or not (repo / path).resolve().is_relative_to((repo / scope).resolve())
-                or name != path.as_posix()
                 or name not in others):
             raise gitdiff.GitError(f"ожидается новый файл внутри источника: {name}")

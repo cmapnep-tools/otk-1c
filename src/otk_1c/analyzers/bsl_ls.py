@@ -97,9 +97,14 @@ def analyzer_config(work, config, help_dir):
 
 def critical_config(exe, config, work, rules):
     """Validate rule identifiers against the installed jpackage distribution."""
-    app = Path(shutil.which(str(exe)) or exe).resolve().parent / "app"
     try:
-        package = (app / (Path(exe).stem + ".cfg")).read_text(encoding="utf-8")
+        launcher = Path(shutil.which(str(exe)) or exe).resolve()
+        candidates = (launcher.parent / "app", launcher.parent.parent / "lib" / "app")
+        cfg_name = launcher.stem + ".cfg"
+        app = next((p for p in candidates if (p / cfg_name).is_file()), None)
+        if app is None:
+            return config, "BSL LS: не найдена конфигурация jpackage в app или ../lib/app рядом с launcher"
+        package = (app / cfg_name).read_text(encoding="utf-8")
         jar = next(line.split("=", 1)[1].replace(chr(92), "/").removeprefix("$APPDIR/")
                    for line in package.splitlines() if line.startswith("app.mainjar="))
         with zipfile.ZipFile(app / jar) as archive:

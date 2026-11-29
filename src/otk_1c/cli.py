@@ -479,7 +479,7 @@ def _gate_json(a):
 
 def _gate_run(a, repo, cfg):
     """Прогон gate по ключам: (сводка, каталог прогона); журнал — в stdout."""
-    run_dir = workspace.new_run(cfg, repo)
+    run_dir = workspace.new_run(cfg, repo, parent=config.parent_dir(repo, cfg))
     opts = pipeline.GateOptions(a.base, a.head, a.worktree, a.source, head_dir=a.dir, base_dir=a.base_dir,
                                 history_days=getattr(a, "history_days", None),
                                 managed_checkout=getattr(a, "managed_checkout", False),

@@ -1,5 +1,6 @@
 """Checkout admission and operation identity through the gate entry point."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,8 @@ from test_collect import BASE_MODULE, CONFIG, FLAGS, HEAD_MODULE, run, write
 
 class TestCheckout(unittest.TestCase):
     def setUp(self):
+        if os.environ.get("OTK_TEST_GIT") != "1":
+            self.skipTest("требуется OTK_TEST_GIT=1")
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -74,8 +77,70 @@ class TestCheckout(unittest.TestCase):
     def test_filtered_working_input_is_rejected(self):
         write(self.src, ".gitattributes", "*.bsl filter=external\n")
         with self.assertRaisesRegex(gitdiff.GitError, "unsupported Git attribute"):
-            checkout.index_tree(self.repo, (), "src/cf")
+            checkout.index_tree(self.repo, ())
         self.assertTrue(checkout.index_tree(self.repo))
+
+    def test_worktree_always_requests_content_refresh(self):
+        # A normal unchanged input still requires content processing on each
+        # capture (including the final verification), rather than a stat check.
+        with patch.object(checkout, "_git_bytes", wraps=checkout._git_bytes) as git:
+            first = checkout.index_tree(self.repo, ())
+            self.assertEqual(first, checkout.index_tree(self.repo, ()))
+        refresh = [c for c in git.call_args_list if "--renormalize" in c.args]
+        self.assertEqual(len(refresh), 2)
+        with patch.object(checkout, "_check_working_inputs", side_effect=AssertionError("worktree read")):
+            self.assertEqual(first, checkout.index_tree(self.repo))
+
+    def test_worktree_checks_attributes_on_all_tracked_inputs(self):
+        write(self.repo, "other.txt", "indexed")
+        run(self.repo, "add", "other.txt")
+        staged = checkout.index_tree(self.repo)
+        write(self.repo, "other.txt", "saved outside scope")
+        write(self.repo, ".gitattributes", "other.txt filter=external\n")
+        with self.assertRaisesRegex(gitdiff.GitError, r"other\.txt: unsupported Git attribute filter"):
+            checkout.index_tree(self.repo, ())
+        self.assertEqual(checkout.index_tree(self.repo), staged)
+
+    def test_literal_names_and_deletion_in_worktree_snapshot(self):
+        names = ("src/cf/имя [1].txt", "src/cf/other [1].txt")
+        for name in names:
+            write(self.repo, name, "old")
+        run(self.repo, "add", ".")
+        write(self.repo, names[0], "new")
+        (self.repo / names[1]).unlink()
+        new = "src/cf/new [2].txt"
+        write(self.repo, new, "selected")
+        checkout.validate_selection(self.repo, "src/cf", (new,))
+        tree = checkout.index_tree(self.repo, (new,))
+        self.assertEqual(gitdiff.git(self.repo, "show", tree + ":" + names[0]).lstrip("\ufeff"), "new")
+        self.assertEqual(gitdiff.git(self.repo, "show", tree + ":" + new).lstrip("\ufeff"), "selected")
+        self.assertNotIn(names[1], gitdiff.git(self.repo, "ls-tree", "-r", "--name-only", tree))
+
+    def test_missing_required_selection_reports_path(self):
+        name = "src/cf/lost.txt"
+        with self.assertRaisesRegex(gitdiff.GitError, name):
+            checkout.validate_selection(self.repo, "src/cf", (name,))
+
+    def test_worktree_removes_file_replaced_by_directory(self):
+        name = "src/cf/notes"
+        write(self.repo, name, "file")
+        run(self.repo, "add", name)
+        staged = checkout.index_tree(self.repo)
+        (self.repo / name).unlink()
+        child = name + "/guide.md"
+        write(self.repo, child, "new guide")
+        tree = checkout.index_tree(self.repo, ())
+        self.assertNotIn(name, gitdiff.git(self.repo, "ls-tree", "-r", "--name-only", tree))
+        tree = checkout.index_tree(self.repo, (child,))
+        self.assertEqual(gitdiff.git(self.repo, "show", tree + ":" + child).lstrip("\ufeff"), "new guide")
+        self.assertEqual(checkout.index_tree(self.repo), staged)
+
+    def test_checkout_git_failure_preserves_stderr(self):
+        import subprocess
+        failure = subprocess.CompletedProcess([], 1, b"", b"git input unavailable")
+        with patch.object(checkout.subprocess, "run", return_value=failure):
+            with self.assertRaisesRegex(gitdiff.GitError, "git input unavailable"):
+                checkout._check_working_inputs(self.repo, b"file\0", {})
 
     def test_cf_pre_checks_saved_module(self):
         from otk_1c.integrations import platform_tools
@@ -255,7 +320,9 @@ class TestCheckout(unittest.TestCase):
         def contender():
             outer = self.run_dir
             try:
-                self.assertTrue(gitdiff.git(self.repo, "for-each-ref", "refs/otk/active").strip())
+                refs = gitdiff.git(self.repo, "for-each-ref", "--format=%(refname)", "refs/otk/active").splitlines()
+                self.assertTrue(refs)
+                self.assertTrue(all(ref.startswith("refs/otk/active/history/") for ref in refs))
                 with self.assertRaises(InfraError):
                     self.gate(opts)
                 workspace.cleanup_trees(self.run_dir)
@@ -265,6 +332,22 @@ class TestCheckout(unittest.TestCase):
         with patch.object(workspace, "_extract_blobs", side_effect=AssertionError("duplicate extraction")):
             self.assertEqual(self.gate(opts, contender)[0], path)
         self.assertFalse(gitdiff.git(self.repo, "for-each-ref", "refs/otk/active").strip())
+        original_read = Path.read_bytes
+        def unreadable_ready(file):
+            if file == slot / "ready":
+                raise PermissionError("ready temporarily unreadable")
+            return original_read(file)
+        with patch.object(Path, "read_bytes", unreadable_ready):
+            self.assertFalse(self.gate(opts)[1]["infra"])
+        ready = slot / "ready"
+        ready.unlink()
+        ready.mkdir()
+        try:
+            with self.assertRaisesRegex(InfraError, "Не удалось восстановить служебный каталог") as failure:
+                self.gate(opts)
+            self.assertEqual(failure.exception.code, "input-changed")
+        finally:
+            ready.rmdir()
         write(path / "src/cf", self.module, "corrupted")
         self.assertFalse(self.gate(opts)[1]["infra"])
 
