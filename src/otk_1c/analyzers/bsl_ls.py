@@ -198,6 +198,36 @@ def _link(src, dest):
             shutil.copyfile(src, dest)
 
 
+def _validate_report(data):
+    if not isinstance(data, dict) or not isinstance(data.get("fileinfos"), list):
+        raise ValueError("нет списка fileinfos")
+    for i, fileinfo in enumerate(data["fileinfos"]):
+        location = f"fileinfos[{i}]"
+        if not isinstance(fileinfo, dict):
+            raise ValueError(f"{location} должен быть объектом")
+        if not isinstance(fileinfo.get("path"), str) or not fileinfo["path"]:
+            raise ValueError(f"{location}.path должен быть непустой строкой")
+        if not isinstance(fileinfo.get("diagnostics"), list):
+            raise ValueError(f"{location}.diagnostics должен быть списком")
+        for j, diagnostic in enumerate(fileinfo["diagnostics"]):
+            _validate_diagnostic(diagnostic, f"{location}.diagnostics[{j}]")
+
+
+def _validate_diagnostic(diagnostic, location):
+    if not isinstance(diagnostic, dict):
+        raise ValueError(f"{location} должен быть объектом")
+    if type(diagnostic.get("code")) not in (str, int):
+        raise ValueError(f"{location}.code должен быть строкой или целым числом")
+    if not isinstance(diagnostic.get("message"), str):
+        raise ValueError(f"{location}.message должен быть строкой")
+    try:
+        line = diagnostic["range"]["start"]["line"]
+    except (KeyError, TypeError):
+        line = None
+    if type(line) is not int or line < 0:
+        raise ValueError(f"{location}.range.start.line должен быть неотрицательным целым числом")
+
+
 def _analyze(exe, cfg_path, work, timeout):
     """Один запуск BSL LS по work/src: (отчёт, None) или (None, причина)."""
     out = work / "out"
@@ -217,10 +247,9 @@ def _analyze(exe, cfg_path, work, timeout):
         return None, "; ".join(causes[:3]) or text.strip()[-300:] or f"нет результата BSL LS (код {r.returncode})"
     try:
         data = json.loads(report.read_text(encoding="utf-8"))
-        if not isinstance(data.get("fileinfos"), list):
-            raise ValueError("нет fileinfos")
+        _validate_report(data)
         return data, None
-    except (OSError, ValueError, AttributeError) as exc:
+    except (OSError, ValueError) as exc:
         return None, f"Некорректный отчёт BSL LS: {exc}"
 
 

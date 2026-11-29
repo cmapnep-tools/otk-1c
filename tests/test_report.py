@@ -1,8 +1,10 @@
 """Сводка и вердикт; коммит контрольных дефектов без изменения рабочего дерева."""
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _fs import rmtree_force
 from otk_1c import model, public
@@ -10,6 +12,7 @@ from otk_1c.extras import controls
 from otk_1c.gate import output, report, report_html
 from otk_1c.probes.executors import extended_check
 from otk_1c.sources import gitdiff
+from otk_1c.sources.git_source import GitSource
 
 PLAN = {"base": "a", "head": "b", "source": "src/cf", "modules": [{"path": "CommonModules/М/Ext/Module.bsl"}],
         "queries": [{"id": "q1", "module": "CommonModules/М/Ext/Module.bsl", "line": 5, "complete": False,
@@ -282,6 +285,33 @@ class TestReport(unittest.TestCase):
                 finding, = summary["findings"]
                 self.assertEqual((finding["file"], finding["line"], finding["message"]), (f"src/cf/{mod}", 2, "нет"))
                 self.assertNotIn("text", finding)
+
+    def test_report_survives_optional_git_source_pipe_failure(self):
+        run_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mod = PLAN["modules"][0]["path"]
+        plan = {**PLAN, "schema": model.PLAN_SCHEMA, "headSha": "a" * 40}
+        static = {"plan": model.plan_id(plan), "findings": [{"check": "metadata-ref", "severity": "error",
+                  "module": mod, "line": 2, "message": "нет"}]}
+        (run_dir / "otk.json").write_text(json.dumps(plan), encoding="utf-8")
+        (run_dir / "static.json").write_text(json.dumps(static), encoding="utf-8")
+        source = GitSource(run_dir, "a" * 40, {mod: b"a" * 40})
+        process = mock.Mock()
+        process.stdin.flush.side_effect = BrokenPipeError
+        process.stdin.close.side_effect = BrokenPipeError
+        source.process = process
+
+        with mock.patch.object(GitSource, "open", return_value=source):
+            summary = report.from_revision(run_dir, plan, run_dir)
+
+        self.assertEqual(summary["code"], 1)
+        finding, = summary["findings"]
+        self.assertEqual(finding["message"], "нет")
+        self.assertNotIn("text", finding)
+        process.stdin.flush.assert_called_once()
+        process.stdin.close.assert_called_once()
+        process.stdout.close.assert_called_once()
+        process.wait.assert_called_once()
+        self.assertIsNone(source.process)
 
     def test_object_method_and_code(self):
         """Объект, метод, место для Конфигуратора и строка кода проверенной редакции."""

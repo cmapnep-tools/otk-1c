@@ -81,8 +81,13 @@ class GitSource:
         return layout.decode(data)
 
     def close(self):
-        if self.process is not None:
-            self.process.stdin.close()
-            self.process.stdout.close()
-            self.process.wait()
-            self.process = None
+        proc, self.process = self.process, None
+        if proc is None:
+            return
+        try:
+            proc.stdin.close()
+        finally:
+            try:
+                proc.stdout.close()
+            finally:
+                proc.wait()

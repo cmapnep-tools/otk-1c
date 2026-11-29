@@ -63,9 +63,13 @@ def pin(repo, snapshot, base):
 
 def _release_abandoned(repo):
     locks = _lock_dir(repo)
-    if not locks.is_dir():
+    try:
+        slots = list(locks.iterdir())
+    except FileNotFoundError:
         return
-    for path in locks.iterdir():
+    except OSError as exc:
+        raise InfraError(f"Не удалось перечислить файлы блокировки истории в {locks}: {exc}") from exc
+    for path in slots:
         if not path.name.isascii() or not path.name.isdecimal():
             continue
         with _open_slot(path) as lock:

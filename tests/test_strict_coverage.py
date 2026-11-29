@@ -1,12 +1,14 @@
-"""Код и фактическое покрытие в strict CI при ответе BSL LS."""
+"""Код и фактическое покрытие в обычном и строгом профилях при ответе BSL LS."""
 import json
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from otk_1c import checks
 from otk_1c.analyzers import bsl_ls
-from otk_1c.gate import report
+from otk_1c.gate import pipeline, report
 
 FIXTURE = Path(__file__).with_name("fixtures") / "04-bslls.json"
 
@@ -71,6 +73,49 @@ class TestStrictCoverage(unittest.TestCase):
                                        {"results": []}, {})
                 self.assertEqual(summary["code"], 2)
                 self.assertIn("src/cf/" + path, {x.get("file") for x in summary["notChecked"]})
+
+    def test_missing_before_is_a_coverage_gap(self):
+        data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        paths = data["paths"]
+        missing, clean = paths
+        modules = [{"path": path, "status": "M", "reason": "changed"} for path in paths]
+        diagnostic = {"code": "ProcedureReturnsValue", "message": "m", "range": {"start": {"line": 0}}}
+
+        def read_module(path):
+            return data["moduleText"] if path in paths else None
+
+        def process(args, *, cwd, **_kwargs):
+            root = Path(cwd)
+            after = root / "src" / "after"
+            fileinfos = [
+                {"path": (after / path).as_uri(), "diagnostics": [diagnostic] if path == missing else []}
+                for path in paths if (after / path).is_file()
+            ]
+            (root / "out" / "bsl-json.json").write_text(json.dumps({"fileinfos": fileinfos}), encoding="utf-8")
+            return CompletedProcess(args, 0)
+
+        with TemporaryDirectory(prefix="otk-coverage-") as work:
+            with patch.object(bsl_ls.subprocess, "run", side_effect=process) as analyzer:
+                findings, info = bsl_ls.run("unused", work, modules, read_module, read_module)
+            self.assertEqual(analyzer.call_count, 2)
+        self.assertEqual(findings, [])
+        self.assertEqual(info["checkedModules"], [clean])
+        self.assertEqual(info["missingModules"], [missing])
+        self.assertNotIn("error", info)
+
+        static = {"findings": findings, "analyzerInfo": {"bslls": info}, "checked": paths}
+        variants = (("on", False, 2, "BSL LS"), ("auto", False, 0, None), ("auto", True, 2, "CI"))
+        for mode, strict, code, verdict in variants:
+            with self.subTest(mode=mode, strict=strict):
+                plan = {"source": "src/cf", "sourceFormat": "designer-xml", "base": "base", "head": "head",
+                        "modules": modules, "queries": [], "removedModules": [], "metadata": []}
+                cfg = {"checks": {"analyzers": mode}, "environment": {"analyzer": "bslls"}}
+                pipeline._record_contract(plan, pipeline.GateOptions(strict_ci=strict), cfg, checks.Gate(cfg), None)
+                summary = report.build(plan, static, {"results": []}, {})
+                self.assertEqual(summary["code"], code)
+                if verdict:
+                    self.assertIn("неполное покрытие обязательной проверки " + verdict, summary["verdict"])
+                self.assertEqual([item["file"] for item in summary["notChecked"]], ["src/cf/" + missing])
 
     def test_static_exit_for_missing_required_module(self):
         from argparse import Namespace

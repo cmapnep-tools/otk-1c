@@ -22,7 +22,7 @@ import hashlib
 import json
 import re
 import urllib.parse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import cache
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -625,6 +625,10 @@ def from_revision(repo, plan, run_dir, timings=None, *, verifying=False):
         return from_files(run_dir, timings, tree)
 
     with ExitStack() as resources:
+        def close_source(source):
+            with suppress(OSError):
+                source.close()
+
         @cache
         def reader():
             sha = plan.get("headSha")
@@ -634,7 +638,7 @@ def from_revision(repo, plan, run_dir, timings=None, *, verifying=False):
                 except (OSError, gitdiff.GitError):
                     source = None
                 if source:
-                    resources.callback(source.close)
+                    resources.callback(close_source, source)
                     return source.read
             return head_reader(lambda: workspace.tree_root(repo, plan, run_dir), plan)
 

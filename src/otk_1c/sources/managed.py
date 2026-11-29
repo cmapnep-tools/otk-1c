@@ -19,16 +19,19 @@ def lease(repo, cfg):
     slot = base / "checkout-v1"
     owner = str(repo.resolve())
     # Publish the owner and the empty directory together. Never adopt an existing directory.
-    if not slot.exists():
-        with tempfile.TemporaryDirectory(dir=base) as temp:
-            fresh = Path(temp) / "slot"
-            fresh.mkdir()
-            (fresh / "owner").write_text(owner, encoding="utf-8")
-            try:
-                fresh.rename(slot)
-            except OSError:
-                if not slot.exists():
-                    raise
+    try:
+        if not slot.exists():
+            with tempfile.TemporaryDirectory(dir=base) as temp:
+                fresh = Path(temp) / "slot"
+                fresh.mkdir()
+                (fresh / "owner").write_text(owner, encoding="utf-8")
+                try:
+                    fresh.rename(slot)
+                except OSError:
+                    if not slot.exists():
+                        raise
+    except OSError as exc:
+        raise InfraError(f"Не удалось подготовить служебный каталог {slot}: {exc}") from exc
     owner_path = slot / "owner"
     try:
         owned = checkout._directory(slot) and owner_path.is_file() and owner_path.read_text(encoding="utf-8") == owner

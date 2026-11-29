@@ -35,6 +35,59 @@ def diag_each(work):
 
 
 class TestLayout(unittest.TestCase):
+    def test_malformed_report_is_analyzer_error(self):
+        path = "CommonModules/Test/Ext/Module.bsl"
+        cases = (
+            (None, "fileinfos[0]"),
+            ({"diagnostics": []}, "fileinfos[0].path"),
+            ({"path": 1, "diagnostics": []}, "fileinfos[0].path"),
+            ({"path": path}, "fileinfos[0].diagnostics"),
+            ({"path": path, "diagnostics": {}}, "fileinfos[0].diagnostics"),
+            ({"path": path, "diagnostics": [None]}, "fileinfos[0].diagnostics[0]"),
+            ({"path": path, "diagnostics": [{"code": [], "message": "m"}]}, "fileinfos[0].diagnostics[0].code"),
+            ({"path": path, "diagnostics": [{"code": "SelfAssign"}]}, "fileinfos[0].diagnostics[0].message"),
+            ({"path": path, "diagnostics": [{"code": "SelfAssign", "message": "m"}]},
+             "fileinfos[0].diagnostics[0].range.start.line"),
+        )
+        for fileinfo, field in cases:
+            with self.subTest(fileinfo=fileinfo), tempfile.TemporaryDirectory() as tmp:
+                def process(*_args, cwd, fileinfo=fileinfo, **_kwargs):
+                    root = Path(cwd)
+                    record = fileinfo
+                    if isinstance(fileinfo, dict) and fileinfo.get("path") == path:
+                        record = {**fileinfo, "path": (root / "src" / "after" / path).as_uri()}
+                    report = root / "out" / "bsl-json.json"
+                    report.write_text(json.dumps({"fileinfos": [record]}), encoding="utf-8")
+                    return mock.Mock(returncode=0)
+
+                with mock.patch.object(bsl_ls.subprocess, "run", side_effect=process):
+                    findings, info = bsl_ls.run(EXE, tmp, [{"path": path, "status": "A"}],
+                                               lambda _: None, lambda rel: AFTER if rel == path else None)
+                self.assertEqual(findings, [])
+                self.assertEqual(info["missingModules"], [path])
+                self.assertIn("Некорректный отчёт BSL LS", info["error"])
+                self.assertIn(field, info["error"])
+
+    def test_report_accepts_uri_and_legacy_absolute_path(self):
+        path = "CommonModules/Test/Ext/Module.bsl"
+        diagnostic = {"code": 12, "message": "m", "range": {"start": {"line": 0}}}
+        for format_path in (str, Path.as_uri):
+            with self.subTest(format_path=format_path), tempfile.TemporaryDirectory() as tmp:
+                def process(*_args, cwd, format_path=format_path, **_kwargs):
+                    root = Path(cwd)
+                    module = root / "src" / "after" / path
+                    report = root / "out" / "bsl-json.json"
+                    fileinfo = {"path": format_path(module), "diagnostics": [diagnostic]}
+                    report.write_text(json.dumps({"fileinfos": [fileinfo]}), encoding="utf-8")
+                    return mock.Mock(returncode=0)
+
+                with mock.patch.object(bsl_ls.subprocess, "run", side_effect=process):
+                    findings, info = bsl_ls.run(EXE, tmp, [{"path": path, "status": "A"}],
+                                               lambda _: None, lambda rel: AFTER if rel == path else None)
+                self.assertEqual(info["checkedModules"], [path])
+                self.assertNotIn("error", info)
+                self.assertEqual([f["check"] for f in findings], ["bslls:12"])
+
     def test_critical_jpackage_layouts(self):
         for linux in (False, True):
             with self.subTest(linux=linux), tempfile.TemporaryDirectory() as tmp:

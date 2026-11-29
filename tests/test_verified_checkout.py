@@ -479,6 +479,63 @@ class TestCheckout(unittest.TestCase):
         with managed.lease(self.repo, self.cfg) as recovered:
             self.assertEqual(recovered, slot)
 
+    def test_managed_initial_filesystem_failures_report_infra_error(self):
+        from otk_1c.errors import InfraError
+        from otk_1c.sources import managed
+
+        workspace.new_run(self.cfg, self.repo)
+        base = workspace.run_dir(self.cfg, self.repo).resolve()
+        slot = base / "checkout-v1"
+        existing = set(base.iterdir())
+        error = OSError("no space left")
+
+        def partial_write(path, *args, **kwargs):
+            self.assertEqual(path.name, "owner")
+            path.write_bytes(b"partial owner")
+            raise error
+
+        for name, operation in (
+            ("create", patch.object(tempfile, "TemporaryDirectory", side_effect=error)),
+            ("write", patch.object(Path, "write_text", partial_write)),
+            ("publish", patch.object(Path, "rename", side_effect=error)),
+        ):
+            with self.subTest(operation=name):
+                with operation, self.assertRaises(InfraError) as failure:
+                    with managed.lease(self.repo, self.cfg):
+                        self.fail("partially initialized slot admitted")
+                self.assertIn(str(slot), str(failure.exception))
+                self.assertIn(str(error), str(failure.exception))
+                self.assertIs(failure.exception.__cause__, error)
+                self.assertEqual(set(base.iterdir()), existing)
+
+        with managed.lease(self.repo, self.cfg) as recovered:
+            self.assertEqual(recovered, slot)
+
+    def test_managed_rechecks_owner_after_concurrent_initialization(self):
+        from otk_1c.errors import InfraError
+        from otk_1c.sources import managed
+
+        workspace.new_run(self.cfg, self.repo)
+        base = workspace.run_dir(self.cfg, self.repo).resolve()
+        slot = base / "checkout-v1"
+        existing = set(base.iterdir())
+        owner = slot / "owner"
+
+        def competing_rename(path, target):
+            self.assertEqual(target, slot)
+            self.assertTrue((path / "owner").is_file())
+            slot.mkdir()
+            owner.write_text("other repo", encoding="utf-8")
+            raise FileExistsError("slot created by another process")
+
+        with patch.object(Path, "rename", competing_rename), self.assertRaises(InfraError) as failure:
+            with managed.lease(self.repo, self.cfg):
+                self.fail("slot with a foreign owner admitted")
+        self.assertEqual(failure.exception.code, "config-invalid")
+        self.assertEqual(owner.read_text(encoding="utf-8"), "other repo")
+        self.assertEqual(set(base.iterdir()), existing | {slot})
+        self.assertFalse((slot / "lease").exists())
+
     def test_managed_repeat_interrupt_recovery_and_contention(self):
         from otk_1c.errors import InfraError
         opts = pipeline.GateOptions(base="HEAD", staged=True, managed_checkout=True)
@@ -532,6 +589,30 @@ class TestCheckout(unittest.TestCase):
 
     def test_history_replay_without_retention_survives_cleanup(self):
         self._history_replay(None)
+
+    def test_history_prune_reports_lock_enumeration_failure_without_traceback(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        from otk_1c import cli
+        from otk_1c.gate import history
+
+        locks = history._lock_dir(self.repo)
+        self.assertEqual(history.prune(self.repo, 1), 0)
+        locks.mkdir()
+        error = PermissionError("lock directory cannot be listed")
+
+        def cannot_iterate(path):
+            self.assertEqual(path, locks)
+            yield from ()
+            raise error
+
+        stderr = StringIO()
+        with patch.object(Path, "iterdir", cannot_iterate), redirect_stderr(stderr):
+            self.assertEqual(cli.main(["history-prune", "--repo", str(self.repo), "--days", "1"]), 2)
+        self.assertIn(str(locks), stderr.getvalue())
+        self.assertIn(str(error), stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
 
     def _history_replay(self, retention):
         import subprocess
