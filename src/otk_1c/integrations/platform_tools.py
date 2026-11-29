@@ -22,6 +22,7 @@ Platform Tools на ненулевой код `post` не реагирует (т
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ from pathlib import Path
 
 from .. import config, model
 from ..errors import InfraError
+from ..filelock import try_lock
 from ..gate import pipeline, report
 from ..probes import designer_check
 from ..probes.executors import com, extended_check
@@ -66,6 +68,20 @@ def parse_args(args_line, cwd):
         out["extension"] = tokens[i + 1] if i + 1 < len(tokens) else None
     elif len(tokens) >= 3 and tokens[0] == "compileext":
         out["extension"] = tokens[2]
+    # PlatformTools joins argv with spaces. v2 nests the Designer options in --additional.
+    raw = args_line or ""
+
+    def option(pattern):
+        m = re.search(r'(?:^|[\s"])' + pattern + r'(?:=|\s+)(?:"([^"]+)"|([^"\s]+))', raw, re.I)
+        return (m[1] or m[2]) if m else None
+
+    if list_path := option(r"(?:--list|-listFile)"):
+        out["listFile"] = str(Path(cwd) / list_path)
+    source = option(r"(?:--src|/LoadConfigFromFiles)")
+    if not source and "cf" in tokens and "load" in tokens and tokens.index("load") == tokens.index("cf") + 1:
+        source = tokens[-1]
+    if source:
+        out["loadSource"] = str(Path(cwd) / source)
     if settings:
         path = Path(settings) if Path(settings).is_absolute() else Path(cwd) / settings
         for k, v in read_profile(path).items():
@@ -293,6 +309,39 @@ def _config_project(cfg, action, log):
     return True
 
 
+def _new_inputs(repo, src, contents):
+    """Tracked changes are always checked. Select untracked files from the load scope."""
+    names = gitdiff.git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", src)
+    new = tuple(x for x in names.split("\0") if x)
+    if contents is None:
+        return new
+    root = (repo / src).resolve()
+    paths = set()
+    for line in contents.decode("utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        rel = Path(line.strip())
+        if rel.anchor or ".." in rel.parts or not (root / rel).resolve().is_relative_to(root):
+            raise InfraError("Путь из списка выходит за пределы исходников")
+        paths.add(rel)
+        if rel.suffix.lower() == ".xml":
+            paths.add(rel.with_suffix(""))  # object XML also loads files in its companion directory
+        if not (root / rel).exists():
+            raise InfraError(f"Файл из списка загрузки отсутствует: {rel}")
+
+    if not paths:
+        raise InfraError("Список загрузки пуст")
+
+    def selected(name):
+        rel = Path(name).relative_to(src)
+        return rel in paths or any(parent in paths for parent in rel.parents)
+
+    ignored = gitdiff.git(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", src)
+    if any(selected(x) for x in ignored.split("\0") if x):
+        raise InfraError("Список загрузки включает файлы, исключённые правилами Git")
+    return tuple(x for x in new if selected(x))
+
+
 def cf_pre(repo, cfg, conn, log=print, open_summary=True, command_id=None):
     """До загрузки основной конфигурации или обновления БД: статика изменённых модулей рабочего дерева
     (относительно [hook] base); ненулевой код отменяет команду — не тратим время на загрузку и запуск."""
@@ -300,12 +349,42 @@ def cf_pre(repo, cfg, conn, log=print, open_summary=True, command_id=None):
         return 0
     d = state_dir(cfg, repo, conn) if conn.get("ibconnection") else workspace.run_dir(cfg, repo) / "pt" / "static"
     d.mkdir(parents=True, exist_ok=True)
-    findings, notes = run_checks(repo, cfg, conn, d, static=True, designer=False, log=log)
-    log(f"otk pt cf-pre: ошибок {len(findings)}")
-    if not findings:
-        return 0
-    _report(d, title("cf-pre", "", command_id), findings, notes, "команда не выполнялась", log, open_summary)
-    return 1
+    with (d / "cf-pre.lock").open("a+b") as lock:
+        if not try_lock(lock):
+            log("otk pt cf-pre: каталог проверки занят; команда отменена")
+            return 2
+        return _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id)
+
+
+def _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id):
+    base = cfg.get("hook", {}).get("base", "origin/master")
+    src = cfg["project"]["source"]
+    list_file = Path(conn["listFile"]) if conn.get("listFile") else None
+    try:
+        if command_id == "1c-platform-tools.cf.loadByList" and list_file is None:
+            raise InfraError("PlatformTools не передал список загрузки")
+        if conn.get("loadSource") and Path(conn["loadSource"]).resolve() != (repo / src).resolve():
+            raise InfraError("Каталог загрузки PlatformTools отличается от project.source")
+        before = list_file.read_bytes() if list_file else None
+        selected = _new_inputs(repo, src, before)
+        # Runtime contexts belong to cf-post. The IDE may edit files during cf-pre.
+        static_cfg = {**cfg, "environment": {**cfg["environment"], "requiredContexts": []}}
+        opts = pipeline.GateOptions(base, worktree=True, static_only=True, verify_worktree=True, include_new=selected)
+        result = pipeline.gate_run(repo, static_cfg, d / "static", opts, log=lambda _: None)
+        if (list_file and before != list_file.read_bytes()) or selected != _new_inputs(repo, src, before):
+            raise InfraError("Состав входов загрузки изменился во время cf-pre")
+        code = result["code"]
+        findings = [f for f in result["findings"] if f["severity"] == "error"]
+        notes = [item["message"] for item in result["infra"]]
+        if code == 2 and not notes:
+            notes.append(result.get("verdict", "Статическая проверка не подтверждена"))
+    except (InfraError, gitdiff.GitError, OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        code, findings, notes = 2, [], [str(exc)]
+    log(f"otk pt cf-pre: код {code}, ошибок {len(findings)}")
+    if code:
+        heading = TITLES.get(command_id) or DEFAULT_TITLE["cf-pre"]
+        _report(d, heading, findings, notes, "команда не выполнялась", log, open_summary)
+    return code
 
 
 def cf_post(repo, cfg, conn, log=print, open_summary=True, command_id=None, on_error=False):
@@ -410,7 +489,7 @@ def markdown(heading, findings, notes, outcome):
     lines = [f"# {heading}", "", f"**{outcome}**", "", f"## Ошибки ({len(findings)})"]
     for f in findings:
         where = f"`{f['file']}:{f['line']}`" if f.get("file") else "—"
-        lines.append(f"- {where} — {f['message']} _({f['step']}:{f['code']})_")
+        lines.append(f"- {where} — {f['message']} _({f['step']}:{f.get('rule', f.get('code', '?'))})_")
     if notes:
         lines += ["", "## Примечания"] + [f"- {n}" for n in notes]
     return "\n".join(lines) + "\n"

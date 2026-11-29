@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -94,6 +95,38 @@ def analyzer_config(work, config, help_dir):
     return Path(config).resolve()
 
 
+def critical_config(exe, config, work, rules):
+    """Validate rule identifiers against the installed jpackage distribution."""
+    app = Path(shutil.which(str(exe)) or exe).resolve().parent / "app"
+    try:
+        package = (app / (Path(exe).stem + ".cfg")).read_text(encoding="utf-8")
+        jar = next(line.split("=", 1)[1].replace(chr(92), "/").removeprefix("$APPDIR/")
+                   for line in package.splitlines() if line.startswith("app.mainjar="))
+        with zipfile.ZipFile(app / jar) as archive:
+            schema = json.loads(archive.read("BOOT-INF/classes/com/github/_1c_syntax/bsl/"
+                                             "languageserver/configuration/schema.json"))
+        unknown = set(rules) - schema["definitions"]["diagnosticParameters"]["properties"].keys()
+        if unknown:
+            return config, "BSL LS: неизвестные правила " + ", ".join(sorted(unknown))
+        data = json.loads(config.read_text(encoding="utf-8-sig"))
+        diagnostics = data.setdefault("diagnostics", {})
+        if diagnostics.get("mode", "on") not in ("on", "only", "all"):
+            return config, "BSL LS: режим diagnostics несовместим с обязательными правилами"
+        if set(rules).intersection(NEEDS_HELP.split(", ")):
+            help_dir = (data.get("v8platform") or {}).get("binPath")
+            if not help_dir or not (Path(help_dir) / "shcntx_ru.hbk").is_file():
+                return config, "BSL LS: обязательному правилу нужна справка платформы"
+        params = diagnostics.setdefault("parameters", {})
+        for rule in rules:
+            if not isinstance(params.get(rule), dict):
+                params[rule] = True
+        selected = work / "critical-config.json"
+        selected.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        return selected, None
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, StopIteration, zipfile.BadZipFile) as exc:
+        return config, f"BSL LS: не удалось подтвердить набор обязательных правил: {exc}"
+
+
 def excluded_by(config):
     """Предикат по excludePaths конфигурации BSL LS: модули раскладываются во временный каталог,
     поэтому сам анализатор шаблоны проекта к ним не применит."""
@@ -166,8 +199,14 @@ def _analyze(exe, cfg_path, work, timeout):
     if r.returncode or not report.exists():
         text = re.sub(r"\x1b\[[0-9;]*m", "", (r.stdout + r.stderr).decode("utf-8", "replace"))
         causes = [ln.strip() for ln in text.splitlines() if "Exception" in ln or ln.startswith("Caused")]
-        return None, "; ".join(causes[:3]) or text[-300:]
-    return json.loads(report.read_text(encoding="utf-8")), None
+        return None, "; ".join(causes[:3]) or text.strip()[-300:] or f"нет результата BSL LS (код {r.returncode})"
+    try:
+        data = json.loads(report.read_text(encoding="utf-8"))
+        if not isinstance(data.get("fileinfos"), list):
+            raise ValueError("нет fileinfos")
+        return data, None
+    except (OSError, ValueError, AttributeError) as exc:
+        return None, f"Некорректный отчёт BSL LS: {exc}"
 
 
 class _Stage:
@@ -217,7 +256,7 @@ class _Stage:
 
 
 def run(exe, work_dir, modules, read_base, read_head, timeout=None, config=None, batch_bytes=BATCH_BYTES,
-        lay=layout.DESIGNER, help_dir=None):
+        lay=layout.DESIGNER, help_dir=None, critical_rules=()):
     """modules — элементы плана; read_base/read_head(rel) -> текст файла выгрузки в редакции «до» / «после»
     или None. Модули раскладываются по своим путям вместе с метаданными (metadata_files) — как в выгрузке.
     Больше batch_bytes текста — анализ пакетами (pack): обе редакции модуля и все модули объекта — в одном
@@ -228,19 +267,33 @@ def run(exe, work_dir, modules, read_base, read_head, timeout=None, config=None,
     work = Path(work_dir) / "bslls"
     shutil.rmtree(work, ignore_errors=True)
     excluded = excluded_by(config)
+    requested_paths = {m["path"] for m in modules}
+    requested = len(modules)
     modules = [m for m in modules if not excluded(m["path"])]
     stage = _Stage(work / "src", modules, read_base, read_head, lay)
     if not stage.files:
-        return [], {"skipped": "нет модулей"}
+        return [], {"skipped": "нет модулей", "missingModules": sorted(requested_paths)}
     own = bool(config and Path(config).exists())
     cfg_path = analyzer_config(work, config, help_dir)
-    diags, failed, runs = _analyze_batches(exe, cfg_path, work, stage, batch_bytes, timeout, own)
-    findings, dropped = _new_findings(modules, diags, stage)
-    info = {"modules": len(modules), "config": str(config) if own else "встроенный набор"}
+    if critical_rules:
+        if sum(side == "after" for side, _ in stage.files) != requested:
+            return [], {"error": "BSL LS: исключены изменённые модули"}
+        cfg_path, problem = critical_config(exe, cfg_path, work, critical_rules)
+        if problem:
+            return [], {"error": problem}
+    diags, failed, runs, completed = _analyze_batches(exe, cfg_path, work, stage, batch_bytes, timeout, own)
+    findings, dropped = _new_findings(modules, diags, stage, critical_rules)
+    checked = sorted(modules[n]["path"] for n in completed)
+    missing = sorted(requested_paths.difference(checked))
+    info = {"checkedModules": checked, "modules": len(checked), "config": str(config) if own else "встроенный набор"}
     try:
         used = json.loads(cfg_path.read_text(encoding="utf-8-sig")).get("v8platform", {}).get("binPath")
     except (ValueError, AttributeError):
         used = None
+    if missing:
+        info["missingModules"] = missing
+    if critical_rules and not failed and not missing:
+        info["criticalChecked"] = True
     if used:
         info["help"] = str(used)                          # справка платформы, с которой работал анализатор
     if runs > 1:
@@ -257,12 +310,14 @@ def run(exe, work_dir, modules, read_base, read_head, timeout=None, config=None,
 def _analyze_batches(exe, cfg_path, work, stage, batch_bytes, timeout, own):
     """Запуски по пакетам. Возвращает ({(редакция, номер модуля): замечания}, [(модулей, ошибка)], запусков)."""
     queue, diags, failed, runs = pack(stage.sizes, batch_bytes), collections.defaultdict(list), [], 0
+    completed = set()
     while queue:
         batch = queue.pop(0)
         nums = set().union(*(stage.units[u] for u in batch))
         keys = [k for k, n in stage.files.items() if n in nums]
         runs += 1
         found, error = collections.defaultdict(list), None
+        verified = set()
         for side in ("after", "before"):
             # «до» нужна только модулям с замечаниями «после»: чистая правка — один запуск
             side_keys = [k for k in keys if k[0] == side and (side == "after" or found[("after", stage.files[k])])]
@@ -274,22 +329,39 @@ def _analyze_batches(exe, cfg_path, work, stage, batch_bytes, timeout, own):
                     _link(stage.path(side, f), bdir / "src" / stage.tops[side] / f)
             limit = timeout or max(600, int(SECONDS_PER_FILE["project" if own else "builtin"] * len(side_keys)))
             data, error = _analyze(exe, cfg_path, bdir, limit)
-            root = (bdir / "src").resolve().as_posix().lower()
-            shutil.rmtree(bdir, ignore_errors=True)
+            root = (bdir / "src").resolve().as_posix()
             if error:
+                shutil.rmtree(bdir, ignore_errors=True)
                 break
-            for fi in data["fileinfos"]:
-                rel = _report_rel(fi["path"], root, stage.tops[side])
-                if (side, rel) in stage.files:
-                    found[(side, stage.files[(side, rel)])].extend(fi["diagnostics"])
+            reported = _batch_results(data, root, side, side_keys, stage, found)
+            shutil.rmtree(bdir, ignore_errors=True)
+            if side == "after":
+                verified.update(stage.files[k] for k in reported)
+            else:
+                verified.difference_update(stage.files[k] for k in set(side_keys) - reported)
         if error and "OutOfMemoryError" in error and len(batch) > 1:
             queue[:0] = [batch[::2], batch[1::2]]
         elif error:
             failed.append((len(nums), error))
         else:
+            completed.update(verified)
             for k, v in found.items():
-                diags[k].extend(v)
-    return diags, failed, runs
+                if k[1] in verified:
+                    diags[k].extend(v)
+    return diags, failed, runs, completed
+
+
+def _batch_results(data, root, side, side_keys, stage, found):
+    reported = set()
+    duplicates = set()
+    for fi in data["fileinfos"]:
+        rel = _report_rel(fi["path"], root, stage.tops[side])
+        if (side, rel) in reported:
+            duplicates.add((side, rel))
+        elif (side, rel) in side_keys:
+            reported.add((side, rel))
+            found[(side, stage.files[(side, rel)])].extend(fi["diagnostics"])
+    return reported - duplicates
 
 
 def _report_rel(uri, root, top):
@@ -297,11 +369,14 @@ def _report_rel(uri, root, top):
     # file:///D:/x (Windows) -> D:/x, file:///home/x (Linux) -> /home/x
     path = unquote(re.sub(r"^file://", "", uri)).replace("\\", "/")
     path = re.sub(r"^/([A-Za-z]:/)", r"\1", path)
-    tail = path[len(root) + 1:] if path.lower().startswith(root) else ""
+    if os.name == "nt" and "~" in path:
+        path = Path(path).resolve().as_posix()
+    prefix = root.rstrip("/") + "/"
+    tail = path[len(prefix):] if os.path.normcase(path).startswith(os.path.normcase(prefix)) else ""
     return tail[len(top) + 1:] if tail.startswith(top + "/") else ""
 
 
-def _new_findings(modules, diags, stage):
+def _new_findings(modules, diags, stage, critical_rules=()):
     """Замечания «после», которых не было «до»; снятые ложные — счётчиком по коду. Возвращает (находки, снятые)."""
     findings, dropped = [], collections.Counter()
     for n, entry in enumerate(modules):
@@ -312,9 +387,11 @@ def _new_findings(modules, diags, stage):
         before = collections.Counter(diag_key(d, old) for d in diags[("before", n)])
         for d in diags[("after", n)]:
             k = diag_key(d, new)
-            if before[k] > 0:
+            existing = before[k] > 0
+            if existing:
                 before[k] -= 1
-                continue
+                if d["code"] not in critical_rules:
+                    continue
             if d["code"] == "ParseError" and dot_break(new, d["range"]["start"]["line"]):
                 dropped["ParseError"] += 1
                 continue
@@ -325,6 +402,8 @@ def _new_findings(modules, diags, stage):
                              "severity": "error" if d["code"] in FAIL_CODES else "warning",
                              "module": entry["path"], "line": d["range"]["start"]["line"] + 1,
                              "message": d["message"]})
+            if d["code"] in critical_rules:
+                findings[-1]["criticalOrigins"] = {findings[-1]["check"]: ["existing" if existing else "new"]}
     return findings, dropped
 
 

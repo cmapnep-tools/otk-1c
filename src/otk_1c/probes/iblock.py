@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from ..errors import InfraError
+from ..filelock import try_lock
 
 DEFAULT_TIMEOUT = 900
 _held: dict[str, BinaryIO] = {}         # путь файла блокировки -> открытый файл (держит блокировку)
@@ -28,20 +29,6 @@ def lock_file(ib, connection=None):
         return p.with_name(p.name + ".otk-lock")
     key = hashlib.sha1(connection.replace("/", "\\").lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
     return Path(tempfile.gettempdir()) / "otk-locks" / f"{key}.lock"
-
-
-def _try_lock(f):
-    try:
-        if os.name == "nt":
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:
-        return False
 
 
 def holder(path):
@@ -68,7 +55,7 @@ def acquire(path, timeout=DEFAULT_TIMEOUT, log=_stderr):
     f = open(path, "a+b")                 # noqa: SIM115 — файл открыт, пока держится блокировка
     deadline = time.monotonic() + max(0, timeout)
     waited = False
-    while not _try_lock(f):
+    while not try_lock(f):
         if time.monotonic() >= deadline:
             f.close()
             who = holder(path)

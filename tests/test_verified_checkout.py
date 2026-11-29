@@ -1,0 +1,334 @@
+"""Checkout admission and operation identity through the gate entry point."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from otk_1c import config
+from otk_1c.gate import pipeline, report
+from otk_1c.sources import checkout, gitdiff, workspace
+from test_collect import BASE_MODULE, CONFIG, FLAGS, HEAD_MODULE, run, write
+
+
+class TestCheckout(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        run(self.root, "init", "-q", "repo")
+        run(self.repo, "config", "user.email", "t@example.invalid")
+        run(self.repo, "config", "user.name", "t")
+        run(self.repo, "config", "core.autocrlf", "false")
+        self.src = self.repo / "src/cf"
+        self.module = "CommonModules/М/Ext/Module.bsl"
+        write(self.src, "Configuration.xml", CONFIG)
+        write(self.src, "CommonModules/М.xml", FLAGS)
+        write(self.src, self.module, BASE_MODULE)
+        write(self.repo, ".gitignore", "*.ignored\n")
+        run(self.repo, "add", ".")
+        run(self.repo, "commit", "-qm", "base")
+        write(self.src, self.module, HEAD_MODULE)
+        run(self.repo, "add", ".")
+        self.cfg = config._merge(config.load(self.repo, {}), {
+            "checks": {"analyzers": "off", "platform-api": "off"},
+            "environment": {"ib": str(self.root / "fake"), "runDir": str(self.root / "runs")}})
+        self.cfg["project"]["source"] = "src/cf"
+
+    def gate(self, opts, callback=None):
+        self.run_dir = workspace.new_run(self.cfg, self.repo)
+        observed = []
+
+        def probe(repo, plan, cfg, run_dir, tree, **kwargs):
+            observed.append(Path(tree))
+            self.assertEqual((Path(tree) / "src/cf" / self.module).read_text(encoding="utf-8-sig").splitlines(),
+                             HEAD_MODULE.splitlines())
+            if callback:
+                callback()
+            return pipeline.runner.write(run_dir, {"timings": {}, "results": []}, kwargs["gate"], plan)
+
+        def analyze(cfg, repo, run_dir, plan, tree, *args):
+            observed.append(tree())
+            return [], {}
+
+        with patch.object(pipeline.runner, "run", side_effect=probe), patch.object(pipeline.analyzers, "run",
+                                                                                   side_effect=analyze):
+            summary = pipeline.gate_run(self.repo, self.cfg, self.run_dir, opts, log=lambda _: None)
+        self.assertEqual(observed[0], observed[1])
+        return observed[0], summary
+
+    def test_worktree_snapshot_reads_flagged_regular_input(self):
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                path = "src/cf/" + self.module
+                run(self.repo, "update-index", "--" + flag, path)
+                try:
+                    staged = checkout.index_tree(self.repo)
+                    write(self.src, self.module, "saved " + flag)
+                    self.assertNotEqual(checkout.index_tree(self.repo, ()), staged)
+                    self.assertEqual(checkout.index_tree(self.repo), staged)
+                finally:
+                    run(self.repo, "update-index", "--no-" + flag, path)
+
+    def test_filtered_working_input_is_rejected(self):
+        write(self.src, ".gitattributes", "*.bsl filter=external\n")
+        with self.assertRaisesRegex(gitdiff.GitError, "unsupported Git attribute"):
+            checkout.index_tree(self.repo, (), "src/cf")
+        self.assertTrue(checkout.index_tree(self.repo))
+
+    def test_cf_pre_checks_saved_module(self):
+        from otk_1c.integrations import platform_tools
+
+        self.cfg["hook"] = {"base": "HEAD"}
+        run(self.repo, "restore", "--source=HEAD", "--staged", "--worktree", ".")
+        path = "src/cf/" + self.module
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                run(self.repo, "update-index", "--" + flag, path)
+                try:
+                    before = gitdiff.git(self.repo, "ls-files", "-v", "--stage", "--", path)
+                    write(self.src, self.module, BASE_MODULE + "\nФункция Ошибка() Экспорт\n"
+                          "Возврат Справочники.ОТКНесуществующийОбъект;\nКонецФункции\n")
+                    self.assertEqual(platform_tools.cf_pre(self.repo, self.cfg, {}, lambda _: None, False), 1)
+                    self.assertEqual(gitdiff.git(self.repo, "ls-files", "-v", "--stage", "--", path), before)
+                finally:
+                    run(self.repo, "update-index", "--no-" + flag, path)
+                    run(self.repo, "restore", "--", path)
+
+    def test_parent_is_part_of_verified_input(self):
+        import shutil
+        parent = self.root / "parent"
+        shutil.copytree(self.src, parent)
+        opts = pipeline.GateOptions(base="HEAD", staged=True, parent=str(parent))
+        _, result = self.gate(opts, lambda: write(parent, self.module, "changed parent"))
+        self.assertEqual(result["code"], 2)
+        self.assertEqual(report.from_files(self.run_dir)["code"], 2)
+
+    def test_parent_capture_survives_loss_of_original(self):
+        import shutil
+        from argparse import Namespace
+
+        from otk_1c import cli
+        from otk_1c.errors import InfraError
+
+        parent = self.root / "parent"
+        shutil.copytree(self.src, parent)
+        opts = pipeline.GateOptions(base="HEAD", staged=True, parent=str(parent))
+        _, stable = self.gate(opts)
+        self.assertEqual(stable["code"], 0)
+        with self.assertRaises(InfraError):
+            cli._plan_path(Namespace(plan=str(self.run_dir / "otk.json")), self.cfg, self.repo)
+        _, changed = self.gate(opts, lambda: parent.rename(self.root / "moved"))
+        self.assertEqual(changed["code"], 2)
+        self.assertFalse(json.loads((self.run_dir / "input-check.json").read_text())["valid"])
+
+    def test_direct_git_reads_request_canonical_objects(self):
+        import subprocess
+
+        from otk_1c.sources.git_source import GitSource
+        with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as reader:
+            sha = gitdiff.rev(self.repo, "HEAD")
+            expected = gitdiff.show(self.repo, sha, "src/cf/" + self.module)
+            direct = GitSource.open(self.repo, sha, "src/cf", self.root / "read")
+            self.assertIsNotNone(direct)
+            try:
+                self.assertEqual(direct.read(self.module).splitlines(), expected.lstrip("\ufeff").splitlines())
+            finally:
+                direct.close()
+            tree = workspace.materialize(self.repo, sha, "src/cf", self.root / "trees")
+            self.assertEqual((tree / "src/cf" / self.module).read_text(encoding="utf-8-sig").splitlines(),
+                             expected.lstrip("\ufeff").splitlines())
+        for call in reader.call_args_list:
+            self.assertIn("--no-replace-objects", call.args[0])
+
+    def test_active_refs_exist_without_history(self):
+        def during_run():
+            refs = gitdiff.git(self.repo, "for-each-ref", "--format=%(refname)", "refs/otk/active/")
+            self.assertEqual(len(refs.splitlines()), 2)
+        self.gate(pipeline.GateOptions(base="HEAD", staged=True), during_run)
+        self.assertFalse(gitdiff.git(self.repo, "for-each-ref", "refs/otk/active/").strip())
+        self.assertFalse((self.run_dir / "history-ref").exists())
+
+    def test_owned_repeat_reuses_root_and_stat_cache(self):
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        with patch.object(workspace, "materialize", side_effect=AssertionError("full extraction")):
+            path, first = self.gate(opts)
+            with patch.object(checkout, "_raw_matches", side_effect=AssertionError("full content pass")):
+                _, second = self.gate(opts)
+        self.assertEqual(path, self.repo)
+        _, isolated = self.gate(pipeline.GateOptions(base="HEAD", staged=True))
+        for field in ("findings", "notChecked", "uncovered", "infra", "code"):
+            self.assertEqual(first[field], isolated[field])
+            self.assertEqual(second[field], isolated[field])
+        self.assertIn("checkout.verify", second["timings"])
+        self.assertEqual(second["timings"]["checkout.materialize"], 0)
+        self.assertGreater(isolated["timings"]["checkout.materialize"], 0)
+
+    def test_partial_stage_and_index_change(self):
+        write(self.src, self.module, "unstaged")
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        index_before = checkout.index_tree(self.repo)
+        path, _ = self.gate(opts)
+        self.assertNotEqual(path, self.repo)
+        self.assertEqual(checkout.index_tree(self.repo), index_before)
+        _, result = self.gate(opts, lambda: run(self.repo, "add", "."))
+        self.assertEqual(result["code"], 2)
+        self.assertEqual(report.from_files(self.run_dir)["code"], 2)
+
+    def test_ignored_extra_and_lost_stability(self):
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        extra = self.src / "extra.ignored"
+        extra.touch()
+        self.assertNotEqual(self.gate(opts)[0], self.repo)
+        extra.unlink()
+        path, result = self.gate(opts, lambda: write(self.src, self.module, BASE_MODULE))
+        self.assertEqual(path, self.repo)
+        self.assertEqual(result["infra"][-1]["reasonCode"], "input-changed")
+
+    def test_staged_parent_change_invalidates_verdict(self):
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        _, result = self.gate(opts, lambda: run(self.repo, "commit", "-qm", "moved parent"))
+        self.assertEqual(result["code"], 2)
+        self.assertEqual(report.from_files(self.run_dir)["code"], 2)
+
+    def test_external_hardlink_uses_isolation(self):
+        import os
+        os.link(self.src / self.module, self.root / "external.bsl")
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        self.assertNotEqual(self.gate(opts)[0], self.repo)
+
+    def test_selected_new_only(self):
+        write(self.src, "new file.txt", "selected")
+        write(self.src, "other file.txt", "other")
+        run(self.repo, "rm", "-q", "src/cf/CommonModules/М.xml")
+        new = "src/cf/new file.txt"
+        opts = pipeline.GateOptions(base="HEAD", worktree=True, include_new=(new,), exclusive_checkout=True)
+        before = checkout.index_tree(self.repo)
+        self.assertNotEqual(self.gate(opts)[0], self.repo)
+        self.assertEqual(before, checkout.index_tree(self.repo))
+        plan = json.loads((self.run_dir / "otk.json").read_text(encoding="utf8"))
+        names = gitdiff.git(self.repo, "ls-tree", "-r", "--name-only", plan["headSha"])
+        self.assertIn(new, names)
+        self.assertNotIn("other file.txt", names)
+        self.assertNotIn("CommonModules/М.xml", names)
+
+    def test_ci_ref_moves_and_filtered_bytes_fall_back(self):
+        run(self.repo, "commit", "-qm", "head")
+        run(self.repo, "branch", "candidate")
+        opts = pipeline.GateOptions(base="HEAD~1", head="candidate", exclusive_checkout=True)
+        path, result = self.gate(opts, lambda: run(self.repo, "branch", "-f", "candidate", "HEAD~1"))
+        self.assertEqual(path, self.repo)
+        self.assertFalse(result["infra"])
+        write(self.repo, ".gitattributes", "*.txt text eol=crlf\n")
+        (self.src / "transformed.txt").write_bytes(b"a\r\n")
+        run(self.repo, "add", ".")
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        self.assertNotEqual(self.gate(opts)[0], self.repo)
+
+    def test_interrupted_verification_does_not_publish(self):
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        with (patch.object(checkout, "_raw_matches", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.gate(opts)
+        self.assertFalse((self.run_dir / ".completed").exists())
+        self.assertEqual(report.from_files(self.run_dir)["code"], 2)
+        self.assertFalse((self.run_dir.parent / "cache/checkout-signature-v1").exists())
+        path, result = self.gate(opts)
+        self.assertEqual(path, self.repo)
+        self.assertFalse(result["infra"])
+
+    def test_managed_repeat_interrupt_recovery_and_contention(self):
+        from otk_1c.errors import InfraError
+        opts = pipeline.GateOptions(base="HEAD", staged=True, managed_checkout=True)
+        original = workspace._extract_blobs
+        def interrupted(*args):
+            original(*args)
+            raise KeyboardInterrupt()
+        with patch.object(workspace, "_extract_blobs", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            self.gate(opts)
+        slot = workspace.run_dir(self.cfg, self.repo) / "checkout-v1"
+        self.assertFalse((slot / "ready").exists())
+        path, result = self.gate(opts)
+        self.assertTrue(path.samefile(slot / "tree"))
+        self.assertFalse(result["infra"])
+        def contender():
+            outer = self.run_dir
+            try:
+                self.assertTrue(gitdiff.git(self.repo, "for-each-ref", "refs/otk/active").strip())
+                with self.assertRaises(InfraError):
+                    self.gate(opts)
+                workspace.cleanup_trees(self.run_dir)
+                self.assertTrue(path.is_dir())
+            finally:
+                self.run_dir = outer
+        with patch.object(workspace, "_extract_blobs", side_effect=AssertionError("duplicate extraction")):
+            self.assertEqual(self.gate(opts, contender)[0], path)
+        self.assertFalse(gitdiff.git(self.repo, "for-each-ref", "refs/otk/active").strip())
+        write(path / "src/cf", self.module, "corrupted")
+        self.assertFalse(self.gate(opts)[1]["infra"])
+
+    def test_history_survives_gc_and_prune_during_active_gate(self):
+        self._history_replay(7)
+
+    def test_history_replay_without_retention_survives_cleanup(self):
+        self._history_replay(None)
+
+    def _history_replay(self, retention):
+        import subprocess
+        import sys
+        import time
+
+        from otk_1c.gate import history
+        opts = pipeline.GateOptions(base="HEAD", staged=True, history_days=7)
+        _, first = self.gate(opts)
+        ref = (self.run_dir / "history-ref").read_text().strip()
+        (self.run_dir / "summary.json").unlink()
+        summary = json.loads(gitdiff.git(self.repo, "show", f"{ref}:summary.json"))
+        self.assertEqual(summary["code"], first["code"])
+        metadata = json.loads(gitdiff.git(self.repo, "show", f"{ref}:metadata.json"))
+        self.assertIn("otk", metadata["versions"])
+        self.assertEqual(metadata["profile"]["checks"]["analyzers"], "off")
+        old = history.PREFIX + str(time.time_ns() - 2 * 86400 * 10**9) + "-" + "a" * 32
+        run(self.repo, "update-ref", old, ref)
+        run(self.repo, "update-ref", "-d", ref)
+        run(self.repo, "gc", "--prune=now")
+        data = gitdiff.git(self.repo, "show", f"{old}^1:src/cf/{self.module}").lstrip("\ufeff")
+        self.assertEqual(data.splitlines(), HEAD_MODULE.splitlines())
+        self.assertEqual(gitdiff.rev(self.repo, old + "^2"), metadata["base"])
+
+        def cleanup():
+            # Simulate an expired completed record while another gate reads the same Git objects.
+            cmd = [sys.executable, "-m", "otk_1c", "history-prune", "--repo", str(self.repo), "--days", "1"]
+            self.assertEqual(subprocess.check_output(cmd).strip(), b"1")
+            pins = gitdiff.git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/otk/active/history")
+            self.assertEqual(set(pins.splitlines()), {metadata["base"], metadata["snapshot"]})
+            run(self.repo, "gc", "--prune=now")
+            self.assertFalse(gitdiff.git(self.repo, "for-each-ref", history.PREFIX).strip())
+
+        self.cfg["checks"]["smoke"] = "off"
+        replay = pipeline.GateOptions(base=old + "^2", head=old + "^1", history_days=retention)
+        _, second = self.gate(replay, cleanup)
+        self.assertEqual(second["code"], first["code"])
+        self.assertFalse(gitdiff.git(self.repo, "for-each-ref", "refs/otk/active/history").strip())
+        if retention is None:
+            self.assertFalse((self.run_dir / "history-ref").exists())
+            return
+        new = (self.run_dir / "history-ref").read_text().strip()
+        self.assertTrue(gitdiff.git(self.repo, "show", new + ":summary.md").strip())
+        updated = json.loads(gitdiff.git(self.repo, "show", new + ":metadata.json"))
+        self.assertNotEqual(metadata["profile"]["checks"]["smoke"], updated["profile"]["checks"]["smoke"])
+
+    def test_history_is_opt_in_and_records_a_failed_gate(self):
+        from otk_1c.gate import history
+        self.gate(pipeline.GateOptions(base="HEAD", staged=True))
+        self.assertFalse(gitdiff.git(self.repo, "for-each-ref", history.PREFIX).strip())
+        self.cfg["history"] = {"days": 3}
+        _, failed = self.gate(pipeline.GateOptions(base="HEAD", staged=True),
+                              lambda: run(self.repo, "commit", "-qm", "moved parent"))
+        ref = (self.run_dir / "history-ref").read_text().strip()
+        saved = json.loads(gitdiff.git(self.repo, "show", ref + ":summary.json"))
+        self.assertEqual((failed["code"], saved["code"]), (2, 2))
+        run(self.repo, "update-ref", "refs/otk/active/history/0/base", "HEAD")
+        self.assertEqual(history.prune(self.repo, 3), 0)
+        self.assertFalse(gitdiff.git(self.repo, "for-each-ref", "refs/otk/active/history").strip())

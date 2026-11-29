@@ -19,6 +19,7 @@ PUBLIC_SUMMARY_FIELDS = frozenset(
         "infra",
         "scenarios",
         "smoke",
+        "verification",
         "timings",
         "designer",
     }
@@ -26,6 +27,7 @@ PUBLIC_SUMMARY_FIELDS = frozenset(
 PUBLIC_FINDING_FIELDS = frozenset(
     {
         "severity",
+        "criticalOrigins",
         "step",
         "rule",
         "file",
@@ -117,6 +119,19 @@ def public_summary(summary):
         else {"reasonCode": "other", "message": _public_value(str(item))}
         for item in summary.get("infra", [])
     ]
+    if isinstance(out.get("verification"), dict):
+        proof = out["verification"]
+        out["verification"] = {
+            key: proof[key] for key in ("staticInputs", "platformApiVersion") if key in proof
+        }
+        out["verification"]["analyzerModules"] = {
+            key: count for key, count in proof.get("analyzerModules", {}).items() if key in ("bslls", "bsl-analyzer")
+        }
+        for group, fields in (("executions", ("executor", "kind", "context", "outcome", "count")),
+                              ("extCheckCoverage", ("module", "contexts"))):
+            out["verification"][group] = [
+                {key: item[key] for key in fields if key in item} for item in proof.get(group, [])
+            ]
     if isinstance(out.get("scenarios"), dict):
         out["scenarios"] = {
             key: value

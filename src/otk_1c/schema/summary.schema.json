@@ -7,6 +7,15 @@
   "required": ["schema", "version", "code", "verdict", "base", "head", "modules", "queries", "findings",
                "notChecked", "uncovered", "notes", "scenarios", "smoke", "timings"],
   "properties": {
+    "verification": {"type":"object","required":["staticInputs","platformApiVersion","analyzerModules","executions","extCheckCoverage"],
+      "properties":{"staticInputs":{"type":"integer","minimum":0},"platformApiVersion":{"type":["string","null"]},
+        "analyzerModules":{"type":"object","additionalProperties":{"type":"integer","minimum":1}},
+        "executions":{"type":"array","items":{"type":"object","required":["executor","kind","context","outcome","count"],
+          "properties":{"executor":{"type":["string","null"]},"kind":{"type":["string","null"]},
+            "context":{"type":["string","null"]},"outcome":{"type":["string","null"]},"count":{"type":"integer","minimum":1}}}},
+        "extCheckCoverage":{"type":"array","items":{"type":"object","required":["module","contexts"],
+          "properties":{"module":{"type":"string"},"contexts":{"type":"array","items":{"type":"string"}}}}}}},
+
     "schema": {"const": "otk.summary.v1"},
     "version": {"type": "string", "description": "версия ОТК"},
     "code": {"enum": [0, 1, 2], "description": "0 — можно отправлять, 1 — есть ошибки, 2 — сбой инфраструктуры, ничего не проверено или не покрыт обязательный контекст"},
@@ -46,7 +55,8 @@
   "$defs": {
     "finding": {"type": "object", "required": ["severity", "step", "rule", "file", "line", "column", "message",
                                                "sources"],
-                "properties": {"severity": {"enum": ["error", "warning"]},
+                "properties": {"criticalOrigins": {"type":"object","propertyNames":{"pattern":"^(bslls|bsla):[A-Za-z][A-Za-z0-9_]*$"},"additionalProperties":{"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["existing","new"]}}},
+                "severity": {"enum": ["error", "warning"]},
                                "step": {"type": "string", "description": "static, run:<исполнитель> или designer (проверка всех модулей Конфигуратором)"},
                                "rule": {"type": "string"}, "file": {"type": ["string", "null"]},
                                "line": {"type": "integer"}, "column": {"type": "integer"},

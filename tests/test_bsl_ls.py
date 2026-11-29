@@ -292,6 +292,15 @@ class TestBslLs(unittest.TestCase):
         got = sorted((f["check"], f["line"], f["severity"]) for f in findings)
         self.assertEqual(got, [("bslls:ProcedureReturnsValue", 9, "error"), ("bslls:SelfAssign", 8, "warning")])
 
+    def test_critical_existing_and_new(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = {"path": "CommonModules/М/Ext/Module.bsl"}
+            findings, info = bsl_ls.run(EXE, tmp, [entry], lambda r: BEFORE if r.endswith(".bsl") else None,
+                                        lambda r: AFTER if r.endswith(".bsl") else None, critical_rules={"SelfAssign"})
+        self.assertTrue(info.get("criticalChecked"), info)
+        self.assertEqual([f["criticalOrigins"]["bslls:SelfAssign"] for f in findings if "criticalOrigins" in f],
+                         [["existing"], ["new"]])
+
     def test_dot_break_real(self):
         """На настоящем BSL LS: перенос после точки — ParseError анализатора снимается, настоящая
         ошибка разбора в другом методе остаётся."""

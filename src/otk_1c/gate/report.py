@@ -22,15 +22,17 @@ import hashlib
 import json
 import re
 import urllib.parse
+from contextlib import ExitStack
+from functools import cache
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from .. import __version__, lang, model
+from .. import __version__, critical, lang, model
 from ..errors import InfraError
 from ..probes.platform import CHECK_MODES
 from ..public import public_summary as public_summary
 from ..sources import bsl, contexts, layout
-from . import reasons
+from . import reasons, verification
 
 PROBE_FAIL = model.FAIL
 _POS = re.compile(r"\((\d+),(\d+)\)")
@@ -115,7 +117,9 @@ def platform_duplicates(plan, static_findings, results):
             dropped[id(f)] = (same or compile_err[f["module"]])[0]
         elif f["check"] in ("bslls:QueryParseError", "bsla:QueryParseError") \
                 and (hit := [s for s in spans[f["module"]] if s[0] <= line <= s[1]]):
-            dropped[id(f)] = next((s[2] for s in hit if s[2]), None)
+            target = next((s[2] for s in hit if s[2]), None)
+            if target is not None or not f.get("criticalOrigins"):
+                dropped[id(f)] = target
         elif f["severity"] == "error" and not analyzer_of(f["check"]):
             own.setdefault((f["module"], f.get("line")), f)
     replaced = {id(r): own[(r.get("module"), r.get("line"))] for rs in compile_err.values() for r in rs
@@ -184,6 +188,7 @@ def collect_findings(plan, static, run, notes=None):
                 "rule": f["check"], "file": f"{src}/{f['module']}", "line": f.get("line") or 1, "column": 1,
                 "message": f["message"], "sources": [_static_source(f)], "_module": f["module"],
                 "_line": f.get("line")}
+        critical.merge_origins(item, f)
         out.append(item)
         for r in results:
             if replaced.get(id(r)) is f:
@@ -230,6 +235,8 @@ def collect_findings(plan, static, run, notes=None):
         target = of_result.get(id(dropped[id(f)])) if dropped[id(f)] is not None else None
         if target is not None:
             _add_source(target, _static_source(f))
+            critical.merge_origins(target, f)
+            target["severity"] = "error" if f.get("criticalOrigins") else target["severity"]
         else:
             false_parse += 1
     if false_parse and notes is not None:
@@ -241,6 +248,7 @@ def collect_findings(plan, static, run, notes=None):
     for f in out:
         key = _finding_key(f)
         if f["step"] == "static" and key in seen:
+            critical.merge_origins(seen[key], f)
             seen[key]["count"] = seen[key].get("count", 1) + 1
         else:
             seen[key] = f
@@ -506,6 +514,7 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
     plan = model.with_dependents(plan, static)
     infra = [reasons.entry(x) for x in (list(infra_errors) + static_.get("infra", []) + run_.get("infra", [])
                                         + designer_.get("infra", []))]
+    critical.require_coverage(plan, static_.get("analyzerInfo", {}), infra)
     bad = contexts.values_error(plan["requiredContexts"]) if "requiredContexts" in plan else None
     if bad:      # план не проходит свою схему: неверное значение пропустило бы непокрытый контекст
         infra.append(reasons.entry({"message": f"requiredContexts плана: {bad}", "reasonCode": "config-invalid"}))
@@ -519,6 +528,7 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
     closes = designer_closes(designer)
     not_checked_ = [{**i, "reasonCode": i.get("reasonCode") or reasons.classify(i.get("reason"))}
                     for i in static_.get("notChecked", []) + run_.get("notChecked", []) + not_checked(plan, run)]
+    not_checked_.extend(verification.bslls_gaps(plan, static_))
     uncovered_ = uncovered(plan, run)
     missing = [] if bad else missing_required(plan, closes, uncovered_, not_checked_, run_)
     code, text = verdict(plan, findings, static, run, infra, designer, missing)
@@ -562,11 +572,22 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
                "notChecked": [i for i in not_checked_ if not closes_item(i)],
                "uncovered": [i for i in uncovered_ if not closes_item(i)], "notes": notes, "infra": infra,
                "scenarios": scenario_counts(plan, run), "smoke": smoke_counts(plan, run), "timings": timings}
+    summary["verification"] = verification.evidence(static_, run_)
     if designer is not None:
         summary["designer"] = {"ran": bool(designer_.get("ran")), "modes": designer_.get("modes", []),
                                "control": designer_.get("control"), "baseline": designer_.get("baseline"),
                                "known": designer_.get("known", 0), "fixed": designer_.get("fixed", 0),
                                "new": len(designer_.get("findings", [])), "closed": closed}
+    if plan.get("strictCI") and any(plan.get(k) for k in (
+        "modules", "queries", "metadata", "removedModules", "smoke", "scenarios"
+    )):
+        for name, step in (("static", static), ("run", run)):
+            if step is None:
+                summary["notChecked"].append({"what": name, "reason": "нет результата шага для этого плана"})
+    if plan.get("requireBslls") and verification.bslls_gaps(plan, static_) and summary["code"] == 0:
+        summary.update(code=2, verdict="неполное покрытие обязательной проверки BSL LS")
+    if plan.get("strictCI") and summary["code"] == 0 and (summary["notChecked"] or summary["uncovered"]):
+        summary.update(code=2, verdict="неполное покрытие обязательной проверки CI")
     return summary
 
 
@@ -588,7 +609,41 @@ def head_reader(tree, plan):
     return read
 
 
-def from_files(run_dir, timings=None, tree=None):
+def from_revision(repo, plan, run_dir, timings=None, *, verifying=False):
+    """Read finding snippets from Git when the executor did not request a directory."""
+    from ..sources import gitdiff, workspace
+    from ..sources.git_source import GitSource
+
+    if (run_dir / "trees").exists() or plan.get("headDir") or not plan.get("headSha"):
+        def tree():
+            return workspace.tree_root(repo, plan, run_dir)
+        if verifying:
+            return from_files(run_dir, timings, tree, verifying=True)
+        return from_files(run_dir, timings, tree)
+
+    with ExitStack() as resources:
+        @cache
+        def reader():
+            sha = plan.get("headSha")
+            if sha and not plan.get("headDir"):
+                try:
+                    source = GitSource.open(repo, sha, plan["source"], run_dir)
+                except (OSError, gitdiff.GitError):
+                    source = None
+                if source:
+                    resources.callback(source.close)
+                    return source.read
+            return head_reader(lambda: workspace.tree_root(repo, plan, run_dir), plan)
+
+        return from_files(run_dir, timings, read=lambda rel: reader()(rel), verifying=verifying)
+
+
+def reject_stale_input(summary):
+    summary["infra"].append({"message": "Вход проверки изменился во время gate", "reasonCode": "input-changed"})
+    summary.update(code=2, verdict="Вход проверки изменился")
+
+
+def from_files(run_dir, timings=None, tree=None, *, read=None, verifying=False):
     """Сводка по файлам шагов каталога прогона (otk report): нет static.json/run.json или он от другого
     плана — шаг не выполнялся. timings — время шагов от сценария; без него — время из run.json. tree — корень
     проверенной редакции (workspace.tree_root): метод и строка кода находок."""
@@ -599,7 +654,14 @@ def from_files(run_dir, timings=None, tree=None):
         step_for(plan, run_dir / name) for name in ("static.json", "run.json", "designer.json"))
     if timings is None:
         timings = {f"run.{k}": v for k, v in (run or {}).get("timings", {}).items()}
-    summary = build(plan, static, run, timings, read=head_reader(tree, plan), designer=designer)
+    summary = build(plan, static, run, timings, read=read or head_reader(tree, plan), designer=designer)
+    if plan.get("verifyCheckoutInput") and not verifying:
+        try:
+            proof = json.loads((run_dir / "input-check.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            proof = None
+        if not isinstance(proof, dict) or proof.get("plan") != model.plan_id(plan) or proof.get("valid") is not True:
+            reject_stale_input(summary)
     summary["notes"] += [n for n in (stale_static, stale_run, stale_designer) if n]
     return summary
 
@@ -701,6 +763,9 @@ def _finding_line(f, with_code=True):
     tail = f" — `{f['file']}:{f['line']}`" if f.get("place") and f.get("file") else ""
     lines = [f"- {head}{method} — {f['message']} [`{f['rule']}`]({doc_link(f['rule'])}) _(найдено: {sources_text(f)})_"
              + (f" ×{f['count']}" if f.get("count") else "") + tail]
+    for rule, states in f.get("criticalOrigins", {}).items():
+        labels = {"new": "новое", "existing": "существовало до правки"}
+        lines.append(f"  Критическое правило {rule} — " + ", ".join(labels[s] for s in states))
     if with_code and f.get("text"):
         lines.append(f"  `{f['text']}`")
     return lines

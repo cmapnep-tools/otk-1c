@@ -134,12 +134,13 @@ class RunTest(unittest.TestCase):
         (self.root / MOD).write_text(self.head, encoding="utf-8-sig")
         (self.root / "Configuration.xml").write_text("<x/>", encoding="utf-8")
 
-    def run_bsla(self, base, status="M"):
+    def run_bsla(self, base, status="M", critical_rules=()):
         with mock.patch.object(bsl_analyzer, "_analyze", side_effect=fake_analyze), \
                 mock.patch.object(bsl_analyzer, "rule_ids", return_value=["SelfAssign", "UnresolvedMethodCall"]):
             return bsl_analyzer.run("bsl-analyzer", self.tmp / "run", self.tmp / "cache", self.root,
                             [{"path": MOD, "status": status, "reason": "changed"}], lambda rel: base,
-                            lambda rel: (self.root / rel).read_text(encoding="utf-8-sig"), {}, self.tmp)
+                            lambda rel: (self.root / rel).read_text(encoding="utf-8-sig"), {}, self.tmp,
+                            critical_rules=critical_rules)
 
     def test_only_new(self):
         findings, info = self.run_bsla(self.base)
@@ -149,6 +150,29 @@ class RunTest(unittest.TestCase):
         self.assertEqual(info["modules"], 1)
         self.assertEqual((self.root / MOD).read_text(encoding="utf-8-sig"), self.head)   # исходник цел
         self.assertFalse((self.tmp / "run" / "bsla" / "before").exists())
+
+    def test_critical_duplicate(self):
+        findings, info = self.run_bsla(self.base, critical_rules={"UnresolvedMethodCall"})
+        key = "bsla:UnresolvedMethodCall"
+        self.assertTrue(info["criticalChecked"])
+        self.assertEqual([(f["line"], f["criticalOrigins"][key]) for f in findings if f["check"] == key],
+                         [(3, ["existing"]), (5, ["new"])])
+
+    def test_critical_analyzer_failure(self):
+        for failed_side in ("after", "before"):
+            def analyze(*args, side=failed_side):
+                if args[5].name == "out-" + side:
+                    return None, "analyzer exited with code 9"
+                return fake_analyze(*args)
+            with self.subTest(failed_side=failed_side), mock.patch.object(
+                    bsl_analyzer, "_analyze", side_effect=analyze), mock.patch.object(
+                    bsl_analyzer, "rule_ids", return_value=["SelfAssign"]):
+                found, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                                               [{"path": MOD}], lambda _: self.base, lambda _: self.head, {},
+                                               self.tmp, critical_rules={"SelfAssign"})
+                self.assertEqual(found, [])
+                self.assertIn("code 9", info["error"])
+                self.assertFalse(info.get("criticalChecked"))
 
     def test_this_object_local(self):
         """В общем модуле ЭтотОбъект — локальная переменная: ThisObjectAssign не ошибка (как у BSL LS)."""
@@ -263,6 +287,17 @@ class AdapterTest(unittest.TestCase):
                           ("bsla:UnresolvedMethodCall", ["bsl-analyzer"])])
         self.assertEqual(merged[0]["severity"], "error")
         self.assertEqual(only, {"bslls": 1, "bsl-analyzer": 1})
+
+    def test_merge_critical_origins_from_both_analyzers(self):
+        first = self.f("bslls:SelfAssign")
+        second = self.f("bsla:SelfAssign", severity="error")
+        first["criticalOrigins"] = {"bslls:SelfAssign": ["existing"]}
+        second["criticalOrigins"] = {"bsla:SelfAssign": ["new"]}
+        merged, _ = analyzers.merge({"bslls": [first], "bsl-analyzer": [second]})
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["severity"], "error")
+        self.assertEqual(merged[0]["criticalOrigins"], {**first["criticalOrigins"], **second["criticalOrigins"]})
+        self.assertEqual(list(first["criticalOrigins"]), ["bslls:SelfAssign"])
 
     def test_not_found(self):
         gate = checks.Gate({"checks": {}})

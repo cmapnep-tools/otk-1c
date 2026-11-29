@@ -1,0 +1,45 @@
+{
+  "paths": [
+    "CommonModules/First/Ext/Module.bsl",
+    "CommonModules/Second/Ext/Module.bsl"
+  ],
+  "moduleText": "// Synthetic test input.\n",
+  "cases": {
+    "empty": {
+      "reported": [],
+      "missing": [
+        "CommonModules/First/Ext/Module.bsl",
+        "CommonModules/Second/Ext/Module.bsl"
+      ],
+      "code": 2
+    },
+    "partial": {
+      "reported": [
+        "CommonModules/First/Ext/Module.bsl"
+      ],
+      "missing": [
+        "CommonModules/Second/Ext/Module.bsl"
+      ],
+      "code": 2
+    },
+    "complete": {
+      "reported": [
+        "CommonModules/First/Ext/Module.bsl",
+        "CommonModules/Second/Ext/Module.bsl"
+      ],
+      "missing": [],
+      "code": 0
+    },
+    "duplicate": {
+      "reported": [
+        "CommonModules/First/Ext/Module.bsl",
+        "CommonModules/First/Ext/Module.bsl",
+        "CommonModules/Second/Ext/Module.bsl"
+      ],
+      "missing": [
+        "CommonModules/First/Ext/Module.bsl"
+      ],
+      "code": 2
+    }
+  }
+}

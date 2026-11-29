@@ -78,6 +78,7 @@ class Plan(TypedDict):
     sourceFormat: str
     source: str
     scriptVariant: str
+    criticalRules: NotRequired[list[str]]
     contextsAvailable: list
     modules: list[ModuleEntry]
     removedModules: list
@@ -92,6 +93,7 @@ class Plan(TypedDict):
 
 
 class StaticFinding(TypedDict):
+    criticalOrigins: NotRequired[dict[str, list[str]]]
     check: str
     severity: str                       # error | warning
     module: str

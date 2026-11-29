@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .. import critical
 from ..checks import Gate
 from ..probes import syntax
 from ..probes.platform import find_bsl_analyzer, find_bslls, find_platform
@@ -94,10 +95,14 @@ def merge(by_analyzer: dict[str, list[dict]]) -> tuple[list[dict], dict[str, int
         for f in findings:
             k = (f["module"], f["line"], f["check"].split(":", 1)[1])
             if k in index:
-                index[k]["analyzers"].append(name)
+                if name not in index[k]["analyzers"]:
+                    index[k]["analyzers"].append(name)
+                critical.merge_origins(index[k], f)
                 index[k]["severity"] = "error" if "error" in (index[k]["severity"], f["severity"]) else "warning"
                 continue
             index[k] = {**f, "analyzers": [name]}
+            if "criticalOrigins" in f:
+                index[k]["criticalOrigins"] = dict(f["criticalOrigins"])
             out.append(index[k])
     if len(by_analyzer) > 1:
         for name in by_analyzer:
@@ -118,8 +123,9 @@ def platform_help(env: dict) -> Path | None:
     return Path(list(found.values())[-1]) if found else None
 
 
-def run(cfg: dict, repo: str | Path, run_dir: str | Path, plan: dict, tree_root: Path, parent: str | None,
-        lay: Layout, read_head: Callable[[str], str | None], ix: dict, gate: Gate) -> tuple[list[dict], dict]:
+def run(cfg: dict, repo: str | Path, run_dir: str | Path, plan: dict, tree_root: Path | Callable[[], Path],
+        parent: str | None, lay: Layout, read_head: Callable[[str], str | None], ix: dict,
+        gate: Gate) -> tuple[list[dict], dict]:
     """Проверка `bslls` выбранными анализаторами по изменённым модулям плана. Возвращает (находки, info):
     info — {"analyzer": выбор, <анализатор>: сведения о прогоне, "onlyIn": расхождения при both}."""
     env = cfg["environment"]
@@ -156,24 +162,33 @@ def run(cfg: dict, repo: str | Path, run_dir: str | Path, plan: dict, tree_root:
         if not exe:
             info[name] = {"skipped": f"{TITLES[name]} не найден ({WHERE[name]})"}
             info.setdefault("notes", []).append(info[name]["skipped"])
+            if gate.mode["analyzers"] == "on":
+                gate.lack("analyzers", TITLES[name], code="no-analyzer")
             continue
+        prefix = "bslls:" if name == "bslls" else "bsla:"
+        required = {r[len(prefix):] for r in plan.get("criticalRules", []) if r.startswith(prefix)}
+        policy_args = {"critical_rules": required} if required else {}
         if name == "bslls":
             found, info[name] = bsl_ls.run(
                 exe, run_dir, changed, read_base, read_head, timeout=env.get("bsllsTimeout"), config=config,
                 batch_bytes=int(env.get("bsllsBatchMB") or bsl_ls.BATCH_BYTES // 2**20) * 2**20, lay=lay,
-                help_dir=platform_help(env))
+                help_dir=platform_help(env), **policy_args)
             found = bsl_ls.drop_known(found, ix)
             if not info[name].get("help") and not info[name].get("skipped"):
                 info.setdefault("notes", []).append(
                     f"BSL LS без справки платформы: правила {bsl_ls.NEEDS_HELP} не работали "
                     "(копия shcntx_ru.hbk — environment.helpDir)")
         else:
+            root = tree_root() if callable(tree_root) else tree_root
             found, info[name] = bsl_analyzer.run(
-                exe, run_dir, Path(run_dir) / "cache", Path(tree_root) / plan["source"], changed, read_base,
+                exe, run_dir, Path(run_dir) / "cache", Path(root) / plan["source"], changed, read_base,
                 read_head, env, repo, lay=lay, extension=cfg["project"].get("extension") or None,
-                parent=parent, excluded=bsl_ls.excluded_by(config))
+                parent=parent, excluded=bsl_ls.excluded_by(config), **policy_args)
+        if required and info[name].get("criticalChecked"):
+            info.setdefault("checkedCriticalRules", []).extend(sorted(prefix + r for r in required))
         for f in found:
-            f["severity"] = "error" if f["check"].split(":", 1)[1] in codes[name] else "warning"
+            blocking = f.get("criticalOrigins") or f["check"].split(":", 1)[1] in codes[name]
+            f["severity"] = "error" if blocking else "warning"
         by_analyzer[name] = found
     findings, only = merge(by_analyzer)
     if len(by_analyzer) == 1:
@@ -181,10 +196,16 @@ def run(cfg: dict, repo: str | Path, run_dir: str | Path, plan: dict, tree_root:
             f.pop("analyzers")
     if only:
         info["onlyIn"] = only
+    _record_errors(info, by_analyzer, gate)
+    return findings, info
+
+
+def _record_errors(info: dict[str, Any], by_analyzer: dict[str, list[dict]], gate: Gate) -> None:
     errors = [f"{TITLES[n]}: {info[n]['error']}" for n in by_analyzer if info[n].get("error")]
+    if errors:
+        gate.failed("analyzers", "; ".join(errors))
     if errors and len(errors) == len(by_analyzer):
         info["error"] = "; ".join(errors)
     elif errors:
         info.setdefault("notes", []).extend(f"{e} — не выполнен" for e in errors)
-    return findings, info
 

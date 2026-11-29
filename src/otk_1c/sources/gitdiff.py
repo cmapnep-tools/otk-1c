@@ -14,7 +14,7 @@ class GitError(Exception):
 
 
 def git(repo, *args, check=True):
-    r = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false", *args],
+    r = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "-c", "core.quotepath=false", *args],
                        capture_output=True, stdin=subprocess.DEVNULL)
     if check and r.returncode:
         raise GitError(f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()}")
@@ -123,7 +123,7 @@ class Blobs:
         if ref is WORKTREE:
             return show(self.repo, ref, path)
         if self.proc is None:
-            self.proc = subprocess.Popen(["git", "-C", str(self.repo), "cat-file", "--batch"],
+            self.proc = subprocess.Popen(["git", "--no-replace-objects", "-C", str(self.repo), "cat-file", "--batch"],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.proc.stdin.write(f"{ref}:{path}\n".encode("utf-8"))
         self.proc.stdin.flush()
@@ -153,7 +153,7 @@ def show(repo, ref, path):
     if ref is WORKTREE:
         p = repo / path
         return layout.read_text(p)
-    r = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{path}"], capture_output=True,
+    r = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "show", f"{ref}:{path}"], capture_output=True,
                        stdin=subprocess.DEVNULL)
     if r.returncode:
         return None

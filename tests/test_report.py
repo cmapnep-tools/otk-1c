@@ -17,6 +17,57 @@ PLAN = {"base": "a", "head": "b", "source": "src/cf", "modules": [{"path": "Comm
 
 
 class TestReport(unittest.TestCase):
+    def test_verification_uses_observed_results(self):
+        static = {"checked": ["a", "a"], "analyzerInfo": {"bslls": {"modules": 1, "checkedModules": ["a"]},
+                  "bsl-analyzer": {"modules": 2, "error": "interrupted"}}, "findings": [],
+                  "apiInfo": {"off": True}}
+        run = {"results": [{"executor": "com", "context": "Server", "kind": "probe", "outcome": "ok"}],
+               "extCheck": {"contexts": ["OrdinaryClient", "WebClient"],
+                            "coverage": [{"module": "a", "contexts": ["OrdinaryClient"]}]}}
+        result = report.public_summary(report.build(PLAN, static, run, {}))
+        proof = result["verification"]
+        self.assertEqual(proof["analyzerModules"], {"bslls": 1})
+        self.assertEqual(proof["staticInputs"], 1)
+        self.assertIsNone(proof["platformApiVersion"])
+        self.assertEqual(proof["extCheckCoverage"], [{"module": "a", "contexts": ["OrdinaryClient"]}])
+        self.assertEqual(proof["executions"][0]["count"], 1)
+        self.assertEqual(result["smoke"]["opened"], 0)
+
+    def test_strict_ci_rejects_partial_success(self):
+        plan = {**PLAN, "queries": []}
+        static = {"checked": [plan["modules"][0]["path"]], "findings": [],
+                  "notChecked": [{"what": "metadata", "reason": "missing dependency"}]}
+        self.assertEqual(report.build(plan, static, None, {})["code"], 0)
+        strict = report.build({**plan, "strictCI": True}, static, None, {})
+        self.assertEqual(strict["code"], 2)
+        self.assertTrue(strict["notChecked"])
+
+    def test_strict_replay_requires_both_steps(self):
+        plan = {**PLAN, "queries": [], "strictCI": True}
+        static = {"checked": [plan["modules"][0]["path"]], "findings": []}
+        strict = report.build(plan, static, None, {})
+        self.assertEqual(strict["code"], 2)
+        self.assertTrue(any(item["what"] == "run" for item in strict["notChecked"]))
+
+    def test_critical_report_replay(self):
+        module = {**PLAN["modules"][0], "reason": "changed"}
+        rule = "bslls:SelfAssign"
+        plan = {**PLAN, "queries": [], "modules": [module], "criticalRules": [rule]}
+        static = {"checked": [module["path"]], "analyzerInfo": {"checkedCriticalRules": [rule]}, "findings": []}
+        self.assertEqual(report.build(plan, static, None, {})["code"], 0)
+        for origin in ("new", "existing"):
+            finding = {"check": rule, "severity": "error", "module": module["path"], "line": 3,
+                       "message": "Self assignment", "criticalOrigins": {rule: [origin]}}
+            static["findings"] = [finding, finding]
+            summary = report.public_summary(report.build(plan, static, None, {}))
+            self.assertEqual(summary["code"], 1)
+            self.assertEqual(summary["findings"][0]["count"], 2)
+            self.assertEqual(summary["findings"][0]["criticalOrigins"], {rule: [origin]})
+        static["analyzerInfo"] = {"bslls": {"error": "analyzer failed"}}
+        summary = report.build(plan, static, None, {})
+        self.assertEqual(summary["code"], 2)
+        self.assertIn("critical-rule-unchecked", [i["reasonCode"] for i in summary["infra"]])
+
     def test_public_summary_allowlist_and_redaction(self):
         summary = {"schema": "otk.summary.v1", "version": "1.0", "code": 1,
                    "findings": [{"severity": "error", "step": "static", "rule": "x", "file": "m.bsl",

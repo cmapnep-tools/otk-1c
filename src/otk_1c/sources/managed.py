@@ -1,0 +1,86 @@
+"""A single owned source directory per checkout, leased for the entire gate."""
+import hashlib
+import os
+import shutil
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from ..errors import InfraError
+from ..filelock import try_lock
+from . import checkout, gitdiff, workspace
+from .git_source import GitSource
+
+
+@contextmanager
+def lease(repo, plan, run_dir, cfg):
+    base = workspace.run_dir(cfg, repo).resolve()
+    if base.is_relative_to(repo.resolve()):
+        raise InfraError("--managed-checkout требует runDir вне репозитория", code="config-invalid")
+    slot = base / "checkout-v1"
+    owner = str(repo.resolve())
+    # Publish the owner and the empty directory together. Never adopt an existing directory.
+    if not slot.exists():
+        with tempfile.TemporaryDirectory(dir=base) as temp:
+            fresh = Path(temp) / "slot"
+            fresh.mkdir()
+            (fresh / "owner").write_text(owner, encoding="utf-8")
+            try:
+                fresh.rename(slot)
+            except OSError:
+                if not slot.exists():
+                    raise
+    if not checkout._directory(slot) or not (slot / "owner").is_file() or (
+        (slot / "owner").read_text(encoding="utf-8") != owner
+    ):
+        raise InfraError("Не удалось подтвердить владельца служебного каталога", code="config-invalid")
+    with (slot / "lease").open("a+b") as lock:
+        if not try_lock(lock):
+            raise InfraError("Служебный каталог занят другим прогоном", code="checkout-busy")
+        ref = "refs/otk/active/" + hashlib.sha256(os.fsencode(str(slot))).hexdigest()
+        sha = plan["headSha"]
+        gitdiff.git(repo, "update-ref", ref, sha)
+        try:
+            yield slot
+        finally:
+            gitdiff.git(repo, "update-ref", "-d", ref, sha)
+
+
+def prepare(repo, plan, run_dir, slot):
+    src = plan["source"]
+    if src == "." or plan.get("sourceFormat") != "designer-xml" or plan.get("scenarioExtensions"):
+        return None
+    source = GitSource.open(repo, plan["headSha"], src, run_dir)
+    if source is None:
+        return None
+    tree = slot / "tree"
+    root = tree / src
+    ready = slot / "ready"
+    marker = ready.read_bytes() if ready.is_file() else b""
+    stamp = None
+    if marker.startswith((source.oid + " ").encode()) and all(checkout._directory(p) for p in (root, *root.parents)
+                                                    if p.is_relative_to(tree) and p.exists()) and root.is_dir():
+        stamp = checkout._stamp(root, source)
+    if not stamp or marker != f"{source.oid} {stamp}".encode():
+        ready.unlink(missing_ok=True)
+        if tree.exists() or tree.is_symlink():
+            if not checkout._directory(tree) or tree.resolve().parent != slot:
+                raise InfraError("Небезопасный путь служебного дерева", code="config-invalid")
+            shutil.rmtree(tree)
+        tree.mkdir()
+        start = time.perf_counter()
+        workspace._extract_blobs(repo, plan["headSha"], src, [], tree)
+        times = workspace.materialization_times.get()
+        if times is not None:
+            times.append(time.perf_counter() - start)
+        stamp = checkout._stamp(root, source)
+        if not stamp or not checkout._raw_matches(root, source):
+            raise InfraError("Служебный каталог не совпадает со снимком Git", code="input-changed")
+        tmp = slot / "ready.tmp"
+        tmp.write_text(f"{source.oid} {stamp}", encoding="ascii")
+        tmp.replace(ready)
+    admission = checkout.Admission(repo, plan["headSha"], src, run_dir, source, stamp)
+    admission.tree = tree
+    admission.root = root
+    return admission

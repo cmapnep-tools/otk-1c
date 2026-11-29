@@ -9,9 +9,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
+from typing import Protocol
 
 from . import gitdiff, layout
+
+
+class Admission(Protocol):
+    key: tuple
+    tree: Path
+    root: Path
+
+    def stable(self) -> bool: ...
+
 
 MAX_PATH = 260                  # предел длины пути Windows без LongPathsEnabled
 TREE_SHA = 12                   # каталог редакции — trees/<начало sha>: длинные пути выгрузки ERP и так у предела
@@ -80,7 +92,21 @@ def _warn_inside(base, repo):
           file=sys.stderr)
 
 
+materialization_times: ContextVar[list[float] | None] = ContextVar("materialization_times", default=None)
+
+
 def materialize(repo, sha, src, trees_dir):
+    times = materialization_times.get()
+    if times is None:
+        return _materialize(repo, sha, src, trees_dir)
+    started = time.perf_counter()
+    try:
+        return _materialize(repo, sha, src, trees_dir)
+    finally:
+        times.append(time.perf_counter() - started)
+
+
+def _materialize(repo, sha, src, trees_dir):
     """Исходные Git blobs источника src в редакции sha в общем дереве редакции trees/<начало sha>: источник плана и
     расширения сценариев извлекаются в одно дерево, каждый — один раз. Готовность — маркер на пару редакция +
     src рядом с деревом (done_marker) или маркер объемлющего источника: остаток неудачного извлечения не
@@ -158,7 +184,7 @@ def _tree_entries(cmd, sha, paths, *, recursive=True):
 
 def git_tree_path(repo: Path, sha: str, path: str) -> str | None:
     """Находит точный путь каталога по Git-дереву, включая ссылки в пути."""
-    cmd = ["git", "-C", str(repo)]
+    cmd = ["git", "--no-replace-objects", "-C", str(repo)]
     listings: dict[bytes, list[tuple[str, bytes, bytes, bytes]]] = {}
     active: set[tuple[str, ...]] = set()
 
@@ -214,7 +240,7 @@ def git_tree_path(repo: Path, sha: str, path: str) -> str | None:
 
 def _extract_blobs(repo, sha, src, extra, target):
     """Список путей и запросы по OID отделены от потока байтов файлов."""
-    cmd = ["git", "-C", str(repo)]
+    cmd = ["git", "--no-replace-objects", "-C", str(repo)]
     entries = _tree_entries(cmd, sha, [src, *extra] if src != "." else [])
     if src != "." and not any(name == src for name, *_ in entries):
         raise gitdiff.GitError(f"источник {src} отсутствует в Git-редакции {sha}")
@@ -248,7 +274,7 @@ def _reject_windows_path_collisions(entries, root):
     """Отказаться от Git-дерева, которое Windows не может представить без потери файлов."""
     seen = {}
     existing = {}
-    has_existing = any(root.iterdir())
+    has_existing = root is not None and any(root.iterdir())
     for name, *_ in entries:
         parts = PurePosixPath(name).parts
         for end in range(1, len(parts) + 1):
@@ -422,7 +448,7 @@ def _resolve_link_target(target: Path, root: Path, dest: Path) -> None:
 
 def done_marker(target, src):
     """Маркер готовности источника src в дереве редакции target: <начало sha>-<хеш src>.done рядом с деревом."""
-    identity = f"git-blobs-v2:{Path(src).as_posix()}".encode("utf-8")
+    identity = f"canonical-git-blobs-v3:{Path(src).as_posix()}".encode("utf-8")
     key = hashlib.sha1(identity, usedforsecurity=False).hexdigest()
     return target.with_name(f"{target.name}-{key}.done")
 
@@ -567,8 +593,20 @@ def cleanup_trees(run_dir, log=print):
         log(f"не удалось удалить временные исходники {trees}: {e}")
 
 
+# Run-scoped capability, never accepted from a saved plan.
+verified_checkout: ContextVar["Admission | None"] = ContextVar("verified_checkout", default=None)
+
+
+def uses_checkout(repo, plan, run_dir):
+    admission = verified_checkout.get()
+    return admission is not None and admission.key == (repo, plan.get("headSha"), plan["source"], run_dir)
+
+
 def tree_root(repo, plan, run_dir):
     """Один снимок Git для статики, загрузки и строк отчёта; --dir читает заданную выгрузку."""
+    admission = verified_checkout.get()
+    if admission and uses_checkout(repo, plan, run_dir):
+        return admission.tree
     if plan.get("headDir"):
         return Path(plan["headDir"])
     head_sha = plan.get("headSha")

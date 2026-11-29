@@ -5,17 +5,32 @@ import json
 import re
 import tempfile
 import time
+from collections.abc import Callable
+from contextlib import ExitStack
+from functools import cache
 from pathlib import Path
 from typing import Any
 
-from .. import analyzers, checks, config, model
+from .. import analyzers, checks, config, critical, model
 from ..errors import InfraError
 from ..probes import build as build_mod, designer_check, edt
 from ..probes.platform import Platform, find_platform, platform_version
-from ..sources import gitdiff, index as index_mod, layout, module_kinds as source_mod, revision, workspace
+from ..sources import (
+    checkout,
+    gitdiff,
+    index as index_mod,
+    layout,
+    managed,
+    module_kinds as source_mod,
+    parent_input,
+    revision,
+    workspace,
+)
+from ..sources.git_source import GitSource
 from ..sources.layout import Layout
 from . import (
     collect as collect_mod,
+    history,
     output,
     platform_api,
     report,
@@ -70,6 +85,12 @@ def static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_ar
     """Статика по плану: static.json (schema/static.schema.json) рядом с планом; план не меняется — зависимые
     модули в `dependents`, решения реестра проверок шага — в `notChecked`/`infra`. Возвращает результат.
     gate (checks.Gate) — решения по проверкам bslls и platform-api; без него — по [checks] настроек."""
+    with ExitStack() as resources:
+        return _static_step(repo, cfg, run_dir, plan_path, parent_arg, gate, index_cache_dir, resources)
+
+
+def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_arg: str | None,
+                 gate: checks.Gate | None, index_cache_dir: Path | None, resources: ExitStack) -> dict[str, Any]:
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     src = plan["source"]
     lay = layout.get(plan.get("sourceFormat"))
@@ -79,23 +100,37 @@ def static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_ar
     head_sha = plan.get("headSha")
     index_cache_dir = index_cache_dir or run_dir / "cache"
     head_dir = plan.get("headDir")
-    if head_dir or head_sha:
+    materialize_seconds = 0.0
+
+    @cache
+    def tree_root() -> Path:
         if head_dir:
-            tree_root = Path(head_dir)
-            ix = index_mod.cached_dir(tree_root / src, index_cache_dir, full=True)
-        else:
-            tree_root = workspace.tree_root(repo, plan, run_dir)
-            ix = index_mod.cached_revision(tree_root / src, index_cache_dir)
-        if parent:
-            ix = index_mod.merge(ix, index_mod.cached_dir(Path(parent), index_cache_dir))
+            return Path(head_dir)
+        if not head_sha:
+            return repo
+        nonlocal materialize_seconds
+        started = time.perf_counter()
+        root = workspace.tree_root(repo, plan, run_dir)
+        if not workspace.uses_checkout(repo, plan, run_dir):
+            materialize_seconds += time.perf_counter() - started
+        return root
+
+    source = GitSource.open(repo, head_sha, src, run_dir) if head_sha and not head_dir else None
+    if source:
+        resources.callback(source.close)
+        ix = index_mod.cached_git(source, lay, index_cache_dir)
+    elif head_dir:
+        ix = index_mod.cached_dir(tree_root() / src, index_cache_dir, full=True)
+    elif head_sha:
+        ix = index_mod.cached_revision(tree_root() / src, index_cache_dir)
     else:
-        tree_root = repo
         ix = index_mod.load(repo, src, index_cache_dir, parent)
+    if parent and (head_dir or head_sha):
+        ix = index_mod.merge(ix, index_mod.cached_dir(Path(parent), index_cache_dir))
     t1 = time.time()
 
     def read_head(rel: str) -> str | None:
-        p = tree_root / src / rel
-        return layout.read_text(p)
+        return source.read(rel) if source else layout.read_text(tree_root() / src / rel)
 
     gate = gate or checks.Gate(cfg)
     names, names_note = platform_names(cfg)
@@ -118,7 +153,9 @@ def static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_ar
                           checked=checked)
     if api and api.hidden_note():
         api_info["notes"] = list(api_info.get("notes", [])) + [api.hidden_note()]
-    deps, dep_findings = static.dependents(tree_root / src, plan, ix, checked=checked) if metadata else ({}, [])
+    deps, dep_findings = (static.dependents(lambda: tree_root() / src, plan, ix, checked=checked,
+                                               modules=source.modules if source else None)
+                          if metadata else ({}, []))
     findings.extend(dep_findings)
     if cfg["project"].get("extension") and not parent:
         for f in findings:
@@ -127,6 +164,7 @@ def static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_ar
                 f["message"] += " (нет --parent: возможно, объект основной конфигурации)"
     t2 = time.time()
     an_findings, an_info = analyzers.run(cfg, repo, run_dir, plan, tree_root, parent, lay, read_head, ix, gate)
+    critical.require_coverage(plan, an_info, gate.infra)
     findings.extend(an_findings)
     t3 = time.time()
     known = {m["path"] for m in plan["modules"]}
@@ -144,6 +182,7 @@ def static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_ar
             "dependentLines": lines})
     result = {**model.header("static", internal=True),
               "index": round(t1 - t0, 1), "checks": round(t2 - t1, 1), "analyzers": round(t3 - t2, 1),
+              "materialize": round(materialize_seconds, 1),
               "analyzerInfo": an_info, "apiInfo": api_info, "findings": findings,
               "dependents": dependents, "checked": sorted(checked),
               **gate.take(), "plan": model.plan_id(plan)}
@@ -282,29 +321,125 @@ class GateOptions:
     fast: bool = False
     all_scenarios: bool = False
     designer: bool = False
+    strict_ci: bool = False
+    staged: bool = False
+    exclusive_checkout: bool = False
+    managed_checkout: bool = False
+    include_new: tuple[str, ...] = ()
+    history_days: int | None = None
+    verify_worktree: bool = False
 
 
 def gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log = print) -> dict[str, Any]:
     """Вся проверка: collect -> static -> build/run -> [designer] -> сводка. Возвращает сводку (code — код выхода)."""
+    measure_checkout = opts.staged or opts.managed_checkout or opts.exclusive_checkout
+    token = workspace.materialization_times.set([] if measure_checkout else None)
     try:
-        summary = _gate_run(repo, cfg, run_dir, opts, log)
+        with ExitStack() as leases:
+            summary = _gate_run(repo, cfg, run_dir, opts, log, leases)
     finally:
         # Отчёты хранят строки исходников; исходное дерево можно восстановить из headSha плана.
         # Оно принадлежит только этому прогону, общий кеш индекса остаётся на месте.
+        workspace.materialization_times.reset(token)
         workspace.cleanup_trees(run_dir, log)
     (run_dir / ".completed").touch()
     return summary
 
 
-def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log) -> dict[str, Any]:
+def _capture_parent(repo: Path, cfg: dict, opts: GateOptions, leases: ExitStack) -> tuple[
+        Callable[[], bool] | None, str | None, GateOptions]:
+    original = {**cfg, "project": dict(cfg["project"])}
+    override = opts.parent
+    root = config.parent_dir(repo, original, override)
+    if root is None:
+        return None, None, opts
+    mirror, digest = parent_input.capture(root, leases)
+    cfg["project"]["parent"] = str(mirror)
+
+    def current() -> bool:
+        try:
+            return config.parent_dir(repo, original, override) == root and parent_input.matches(root, digest)
+        except (InfraError, OSError):
+            return False
+
+    return current, digest, dataclasses.replace(opts, parent=str(mirror))
+
+
+def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log,
+              leases: ExitStack) -> dict[str, Any]:
     run_dir.mkdir(parents=True, exist_ok=True)
+    if opts.strict_ci and opts.static_only:
+        raise InfraError("--strict-ci требует полного gate", code="config-invalid")
+    days = opts.history_days if opts.history_days is not None else cfg.get("history", {}).get("days")
+    if days is not None:
+        if opts.head_dir or opts.vendor:
+            raise InfraError("История требует Git-снимок", code="config-invalid")
+        if type(days) is not int or days < 1:
+            raise InfraError("history.days должен быть положительным целым", code="config-invalid")
     vendor_prep = vendor_mod.prepare(cfg, run_dir, log=log) if opts.vendor else None
     if vendor_prep:
         opts = dataclasses.replace(opts, head_dir=str(vendor_prep["head"]), base_dir=str(vendor_prep["base"]))
     cfg = {**cfg, "project": dict(cfg["project"])}
+    parent_check, parent_digest, opts = _capture_parent(repo, cfg, opts, leases)
     gate = checks.Gate(cfg)
     timings: dict[str, float] = {}
-    plan, plan_path = _plan_step(repo, cfg, run_dir, opts, gate, vendor_prep, timings, log)
+    plan, plan_path = _plan_step(repo, cfg, run_dir, opts, gate, vendor_prep, timings, log,
+                                 history_leases=leases, parent_digest=parent_digest)
+    if days is not None:
+        history.prune(repo, days)
+    start = time.perf_counter()
+    materials = workspace.materialization_times.get()
+    prior_materialization = sum(materials or ())
+    admitted = None
+    if opts.exclusive_checkout and not (opts.head_dir or opts.vendor or config.parent_dir(repo, cfg, opts.parent)):
+        admitted = checkout.admit(repo, plan, run_dir, workspace.run_dir(cfg, repo) / "cache")
+    if opts.managed_checkout:
+        slot = leases.enter_context(managed.lease(repo, plan, run_dir, cfg))
+        if admitted is None and not config.parent_dir(repo, cfg, opts.parent):
+            admitted = managed.prepare(repo, plan, run_dir, slot)
+    if opts.exclusive_checkout or opts.managed_checkout:
+        extraction = sum(materials or ()) - prior_materialization
+        timings["checkout.verify"] = round(max(0, time.perf_counter() - start - extraction), 3)
+    token = workspace.verified_checkout.set(admitted)
+    try:
+        summary = _execute_plan(repo, cfg, run_dir, opts, gate, timings, plan, plan_path, vendor_prep, log)
+        start = time.perf_counter()
+        stale = bool(admitted and not admitted.stable())
+        stale |= parent_check is not None and not parent_check()
+        verify_worktree = opts.verify_worktree or opts.managed_checkout or opts.exclusive_checkout or opts.include_new
+        if opts.staged or (opts.worktree and verify_worktree):
+            try:
+                current = checkout.index_tree(repo, opts.include_new if opts.worktree else None, plan["source"])
+                stale |= current != gitdiff.git(repo, "rev-parse", plan["headSha"] + "^{tree}").strip()
+                if opts.staged:
+                    stale |= _optional_rev(repo, "HEAD") != _optional_rev(repo, plan["headSha"] + "^")
+            except (OSError, gitdiff.GitError):
+                stale = True
+        if opts.exclusive_checkout or opts.managed_checkout or opts.staged or opts.verify_worktree or opts.include_new:
+            summary["timings"]["checkout.final"] = round(time.perf_counter() - start, 3)
+        materializations = workspace.materialization_times.get()
+        if materializations is not None:
+            summary["timings"]["checkout.materialize"] = round(sum(materializations), 3)
+        if plan.get("verifyCheckoutInput"):
+            proof = {"plan": model.plan_id(plan), "valid": not stale}
+            pending = run_dir / "input-check.tmp"
+            pending.write_text(json.dumps(proof), encoding="utf-8")
+            pending.replace(run_dir / "input-check.json")
+        if stale:
+            report.reject_stale_input(summary)
+        output.write(summary, run_dir, Path(opts.head_dir) if opts.head_dir else repo)
+        if days is not None:
+            ref = history.save(repo, run_dir, plan, cfg, opts, gate.mode)
+            (run_dir / "history-ref").write_text(ref + "\n", encoding="ascii")
+            log(f"История ОТК — {ref}")
+        return summary
+    finally:
+        workspace.verified_checkout.reset(token)
+
+
+def _execute_plan(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: checks.Gate,
+                  timings: dict[str, float], plan: dict, plan_path: Path, vendor_prep: dict | None,
+                  log: model.Log) -> dict[str, Any]:
     built, skip_designer = False, None       # шаг run загрузил редакцию в копию ИБ; почему designer не выполнять
     if any(plan.get(key) for key in ("modules", "queries", "scenarios", "smoke", "metadata", "removedModules")):
         built, skip_designer = _probe_step(repo, cfg, run_dir, opts, plan, plan_path, gate, timings, log)
@@ -319,9 +454,7 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
         timings["designer"] = round(time.time() - t, 1)
     if vendor_prep:
         vendor_mod.cleanup(run_dir)
-    summary = report.from_files(run_dir, timings, lambda: workspace.tree_root(repo, plan, run_dir))
-    output.write(summary, run_dir, Path(opts.head_dir) if opts.head_dir else repo)
-    return summary
+    return report.from_revision(repo, plan, run_dir, timings, verifying=bool(plan.get("verifyCheckoutInput")))
 
 
 def _git_source(repo: Path, head_sha: str, project: dict, override: str | None) -> tuple[str, bool]:
@@ -364,8 +497,50 @@ def detect_plan_extension(repo: Path, cfg: dict, plan: dict) -> None:
         project.update(extension=props.name, extensionDetected=True)
 
 
+def _optional_rev(repo: Path, ref: str) -> str:
+    return gitdiff.git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False).strip()
+
+
+def _gate_head(repo: Path, opts: GateOptions, project: dict) -> str:
+    if opts.staged or opts.worktree:
+        parent = _optional_rev(repo, "HEAD") if opts.staged else gitdiff.rev(repo, "HEAD")
+        scope = "."
+        if opts.worktree:
+            _, scope, _ = git_plan_source(repo, parent, project, opts.source)
+            if opts.include_new:
+                checkout.validate_selection(repo, scope, opts.include_new)
+        tree = checkout.index_tree(repo, opts.include_new if opts.worktree else None, scope)
+        return checkout.snapshot(repo, tree, parent)
+    return opts.head
+
+
+def _record_input_policy(plan: dict, opts: GateOptions) -> None:
+    if opts.staged or opts.verify_worktree or opts.managed_checkout or opts.exclusive_checkout or opts.include_new:
+        plan["verifyCheckoutInput"] = True
+    if opts.staged:
+        plan["inputMode"] = "staged"
+    elif opts.verify_worktree or opts.managed_checkout or opts.exclusive_checkout or opts.include_new:
+        plan["inputMode"] = "worktree" if opts.worktree else "revision"
+    if opts.include_new:
+        plan["selectedNew"] = sorted(set(opts.include_new))
+    if opts.strict_ci:
+        plan["strictCI"] = True
+
+
+def _record_contract(plan: dict, opts: GateOptions, cfg: dict, gate: checks.Gate, parent_digest: str | None) -> None:
+    env = cfg["environment"]
+    if gate.mode["analyzers"] == "on" and "bslls" in analyzers.selected(env, plan["sourceFormat"])[0]:
+        plan["requireBslls"] = True
+    critical.record(plan, cfg)
+    _record_input_policy(plan, opts)
+    if parent_digest:
+        plan["parentDigest"] = parent_digest
+        plan["verifyCheckoutInput"] = True
+
+
 def _plan_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: checks.Gate,
-               vendor_prep: dict | None, timings: dict[str, float], log: model.Log) -> tuple[dict, Path]:
+               vendor_prep: dict | None, timings: dict[str, float], log: model.Log,
+               *, history_leases: ExitStack | None = None, parent_digest: str | None = None) -> tuple[dict, Path]:
     """Шаг collect: план с запросами, сценариями и формами дымового теста -> otk.json. Возвращает (план, путь)."""
     if opts.base is None and opts.head_dir is None:
         opts = dataclasses.replace(opts, base=gitdiff.empty_commit(repo))
@@ -373,21 +548,28 @@ def _plan_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: ch
     # нет выгрузки основной конфигурации — сразу и понятно, а не в индексе
     parent_root = config.parent_dir(repo, cfg, opts.parent)
     project = cfg["project"]
-    head = opts.head
     untracked: list[str] = []
     t = time.time()
     if opts.head_dir:
         plan = collect_mod.collect_dirs(opts.base_dir, opts.head_dir, env["contexts"], env["ordinaryApplication"],
                                         parent_root, env.get("requiredContexts", ()))
     else:
-        if opts.worktree:
-            stash = gitdiff.git(repo, "stash", "create").strip()  # коммит без изменения ветки и индекса
-            head = stash or "HEAD"
+        head = _gate_head(repo, opts, project)
+        if opts.staged:
+            parent = _optional_rev(repo, head + "^")
+            if opts.base != "HEAD" and (not parent or gitdiff.rev(repo, opts.base) != parent):
+                raise InfraError("--staged требует базу предстоящего коммита (--base HEAD)", code="config-invalid")
+            opts = dataclasses.replace(opts, base=parent or gitdiff.empty_commit(repo))
+        if history_leases is not None:
+            head = gitdiff.rev(repo, head)
+            opts = dataclasses.replace(opts, base=gitdiff.rev(repo, opts.base))
+            history_leases.enter_context(history.pin(repo, head, opts.base))
         head_sha, src, source_detected = git_plan_source(repo, head, project, opts.source)
         if source_detected:
             log(f"выгрузка — {src} (в корне репозитория; project.source не задан)")
         if opts.worktree:
-            untracked = gitdiff.git(repo, "ls-files", "--others", "--exclude-standard", "--", src).split()
+            others = gitdiff.git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", src)
+            untracked = [name for name in others.split("\0") if name and name not in opts.include_new]
         plan = collect_mod.collect(repo, opts.base, head, src, env["contexts"], env["ordinaryApplication"],
                                    parent_root, env.get("requiredContexts", ()), head_sha=head_sha)
     if not opts.vendor:
@@ -432,7 +614,9 @@ def _plan_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: ch
     if exts:
         log(f"сценарии: тестов {sum(len(e['tests']) for e in exts)}, выбрано {len(plan['scenarios'])}")
     plan["smoke"] = smoke_forms(plan["forms"], cfg.get("smoke", {})) if gate.enabled("smoke") else []
+    _record_contract(plan, opts, cfg, gate, parent_digest)
     plan["notes"] = notes
+    (run_dir / "input-check.json").unlink(missing_ok=True)
     plan_path.write_text(collect_mod.dumps(plan), encoding="utf-8")
     plan = json.loads(plan_path.read_text(encoding="utf-8"))   # отпечаток (model.plan_id) — по записанному плану
     for stale in ("static.json", "run.json", "designer.json"):   # файлы шагов прошлого прогона не нужны и в каталоге

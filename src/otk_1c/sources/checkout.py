@@ -1,0 +1,220 @@
+"""Admission of an explicitly single-writer checkout; Git blobs remain the reference."""
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+
+from . import gitdiff
+from .git_source import GitSource
+
+
+def _git(repo, *args, env=None, data=b""):
+    proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args],
+                          capture_output=True, input=data, env=env)
+    if proc.returncode:
+        raise gitdiff.GitError(proc.stderr.decode("utf-8", "replace").strip())
+    return proc.stdout.strip().decode("ascii")
+
+
+def _check_working_inputs(repo, scope, selected, env):
+    paths = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "ls-files", "-z",
+                                     "--", scope], env=env)
+    paths += b"".join(os.fsencode(name) + b"\0" for name in selected)
+    if paths:
+        attrs = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), "check-attr",
+                                         "--stdin", "-z", "filter", "working-tree-encoding", "ident"],
+                                        input=paths, env=env).removesuffix(b"\0").split(b"\0")
+        for path, attr, value in zip(attrs[::3], attrs[1::3], attrs[2::3], strict=True):
+            if value not in (b"unspecified", b"unset"):
+                raise gitdiff.GitError(f"{os.fsdecode(path)}: unsupported Git attribute {os.fsdecode(attr)}")
+
+
+def index_tree(repo, selected=None, scope="."):
+    """Copy the caller's actual index, including its partially staged entries."""
+    with tempfile.TemporaryDirectory() as tmp:
+        private = Path(tmp) / "index"
+        index = gitdiff.git(repo, "rev-parse", "--path-format=absolute", "--git-path", "index").rstrip("\r\n")
+        if Path(index).exists():
+            # Git uses the index timestamp to detect same-tick worktree edits.
+            shutil.copy2(index, private)
+        env = {**os.environ, "GIT_INDEX_FILE": str(private)}
+        if selected is not None:
+            _check_working_inputs(repo, scope, selected, env)
+            flags = subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo),
+                                             "ls-files", "-v", "-z"], env=env)
+            for option, names in (
+                ("--no-assume-unchanged", [e[2:] for e in flags.split(b"\0") if e[:1].islower()]),
+                ("--no-skip-worktree", [e[2:] for e in flags.split(b"\0") if e[:1].upper() == b"S"]),
+            ):
+                if option == "--no-skip-worktree" and any(
+                        not os.path.lexists(repo / os.fsdecode(name)) for name in names):
+                    raise gitdiff.GitError("incomplete sparse checkout")
+                if names:
+                    _git(repo, "update-index", option, "-z", "--stdin", env=env, data=b"\0".join(names) + b"\0")
+            _git(repo, "add", "-u", "--", ".", env=env)
+            if selected:
+                paths = b"".join(name.encode("utf-8") + b"\0" for name in selected)
+                _git(repo, "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul",
+                     data=paths, env=env)
+        return _git(repo, "write-tree", env=env)
+
+
+def snapshot(repo, tree, parent):
+    return _git(repo, "-c", "user.name=otk", "-c", "user.email=otk@otk.invalid",
+                "commit-tree", tree, *(("-p", parent) if parent else ()), "-m", "OTK input")
+
+
+def _regular(st):
+    return stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def _directory(path):
+    st = path.lstat()
+    return stat.S_ISDIR(st.st_mode) and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    # Windows st_ctime is creation time on supported Python releases.
+    class _BasicInfo(ctypes.Structure):
+        _fields_ = [(key, ctypes.c_longlong) for key in ("created", "accessed", "written", "changed")]
+        _fields_.append(("attributes", wintypes.DWORD))
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _open = _kernel.CreateFileW
+    _open.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _open.restype = wintypes.HANDLE
+    _info = _kernel.GetFileInformationByHandleEx
+    _info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _close = _kernel.CloseHandle
+    _close.argtypes = [wintypes.HANDLE]
+
+    def change_token(path, st):
+        handle = _open(str(path), 0x80, 7, None, 3, 0x00200000, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            info = _BasicInfo()
+            if not _info(handle, 0, ctypes.byref(info), ctypes.sizeof(info)) or not info.changed:
+                raise OSError("file change time unavailable")
+            return info.changed
+        finally:
+            _close(handle)
+else:
+    def change_token(path, st):
+        return st.st_ctime_ns
+
+
+def _stamp(root, source):
+    """Include directories (even empty ones), exact spelling, identity, mode and OS change time."""
+    expected_dirs = set()
+    for name in source.files:
+        parent = name.rpartition("/")[0]
+        while parent and parent not in expected_dirs:
+            expected_dirs.add(parent)
+            parent = parent.rpartition("/")[0]
+    found = set()
+    pending = [root]
+    digest = hashlib.sha256()
+    while pending:
+        parent = pending.pop()
+        for path in sorted(parent.iterdir()):
+            name = path.relative_to(root).as_posix()
+            st = path.lstat()
+            if name in expected_dirs and _directory(path):
+                expected_dirs.remove(name)
+                pending.append(path)
+            elif name in source.files and _regular(st):
+                if not st.st_ino or st.st_nlink != 1:
+                    return None
+                if os.name != "nt" and bool(st.st_mode & 0o111) != (name in source.executables):
+                    return None
+                found.add(name)
+                record = [name, st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, change_token(path, st)]
+                digest.update(json.dumps(record, ensure_ascii=True).encode() + b"\n")
+            else:
+                return None
+    return digest.hexdigest() if found == source.files.keys() and not expected_dirs else None
+
+
+def _raw_matches(root, source):
+    for name, oid in source.files.items():
+        with (root / name).open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+            digest.update(f"blob {size}\0".encode())
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest().encode() != oid:
+            return False
+    return True
+
+
+class Admission:
+    def __init__(self, repo, sha, src, run_dir, source, stamp):
+        self.key = (repo, sha, src, run_dir)
+        self.tree = repo
+        self.root = repo / src
+        self.source, self.stamp = source, stamp
+
+    def stable(self):
+        root = self.root
+        try:
+            return all(_directory(p) for p in (root, *root.parents) if p.is_relative_to(self.tree)) and (
+                _stamp(root, self.source) == self.stamp)
+        except OSError:
+            return False
+
+
+def admit(repo, plan, run_dir, cache_dir):
+    src = plan["source"]
+    if src == "." or plan.get("sourceFormat") != "designer-xml" or plan.get("scenarioExtensions"):
+        return None
+    root = repo / src
+    if root.is_absolute() and not root.is_relative_to(repo):
+        return None
+    try:
+        source = GitSource.open(repo, plan["headSha"], src, run_dir)
+        if source is None or not all(_directory(p) for p in (root, *root.parents) if p.is_relative_to(repo)):
+            return None
+        stamp = _stamp(root, source)
+        if stamp is None:
+            return None
+        marker = cache_dir / "checkout-signature-v1"
+        if marker.resolve().is_relative_to(repo.resolve()):
+            return None
+        signature = f"{source.oid} {stamp}"
+        cached = marker.read_bytes() if marker.is_file() else b""
+        admitted = Admission(repo, plan["headSha"], src, run_dir, source, stamp)
+        if cached != signature.encode():
+            if not _raw_matches(root, source) or not admitted.stable():
+                return None
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as pending:
+                pending.write(signature.encode())
+            try:
+                os.replace(pending.name, marker)
+            finally:
+                Path(pending.name).unlink(missing_ok=True)
+        return admitted
+    except (OSError, gitdiff.GitError):
+        return None
+
+def validate_selection(repo, scope, selected):
+    others = set(gitdiff.git(repo, "--literal-pathspecs", "ls-files", "--others", "--exclude-standard",
+                             "-z", "--", scope).split("\0"))
+    for name in selected:
+        path = Path(name)
+        if (path.anchor or ".." in path.parts or not path.is_relative_to(Path(scope))
+                or not _regular((repo / path).lstat())
+                or not (repo / path).resolve().is_relative_to((repo / scope).resolve())
+                or name != path.as_posix()
+                or name not in others):
+            raise gitdiff.GitError(f"ожидается новый файл внутри источника: {name}")

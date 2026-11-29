@@ -3,9 +3,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from _fs import rmtree_force
+from otk_1c.errors import InfraError
 from otk_1c.integrations import platform_tools
+from test_collect import run
 
 
 class PtArgsTest(unittest.TestCase):
@@ -66,6 +69,39 @@ class PtArgsTest(unittest.TestCase):
         self.assertEqual(platform_tools.cf_post(self.tmp, cfg, {"ibconnection": r"/FC:\Демо"}, logs.append,
                                                 open_summary=False), 0)
         self.assertTrue(all("пропущена" in m for m in logs))
+
+    def test_cf_pre_blocks_failed_static(self):
+        run(self.tmp, "init", "-q")
+        cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
+        for outcome in (InfraError("static unavailable"), {"code": 2, "findings": [], "infra": [{"message": "lost"}]}):
+            with self.subTest(outcome=outcome), patch.object(platform_tools.pipeline, "gate_run") as gate:
+                if isinstance(outcome, Exception):
+                    gate.side_effect = outcome
+                else:
+                    gate.return_value = outcome
+                self.assertEqual(platform_tools.cf_pre(self.tmp, cfg, {}, open_summary=False), 2)
+
+    def test_selected_new_files_and_list_changed(self):
+        run(self.tmp, "init", "-q")
+        root = self.tmp / "src/cf"
+        for name in ("M.xml", "M/Ext/Module.bsl", "Other.bsl"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        listing = self.tmp / "objects.txt"
+        listing.write_text("M.xml", encoding="utf-8-sig")
+        for args in ('cf load --list objects.txt src/cf',
+                     'designer --additional "/LoadConfigFromFiles src/cf -listFile objects.txt"'):
+            conn = platform_tools.parse_args(args, self.tmp)
+            self.assertEqual(Path(conn["listFile"]), listing)
+        cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
+        def change(repo, cfg, run_dir, opts, **kwargs):
+            self.assertEqual(set(opts.include_new), {"src/cf/M.xml", "src/cf/M/Ext/Module.bsl"})
+            listing.write_text("Other.bsl", encoding="utf-8")
+            return {"code": 0, "infra": [], "findings": []}
+        with patch.object(platform_tools.pipeline, "gate_run", side_effect=change):
+            self.assertEqual(platform_tools.cf_pre(self.tmp, cfg, conn, open_summary=False,
+                                                   command_id="1c-platform-tools.cf.loadByList"), 2)
 
     def test_no_connection(self):
         c = platform_tools.parse_args("", self.tmp)

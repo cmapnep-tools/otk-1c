@@ -330,6 +330,12 @@ def _load(platform, run_dir, dump, files, extension, state, new_state, modules=N
         return {"action": "up-to-date", "commit": new_state["commit"]}
     src_layout = layout.detect(dump)
     _check_lfs(dump, files if src_layout is layout.DESIGNER else None, git_snapshot=git_snapshot)
+    admission = workspace.verified_checkout.get()
+    if admission is not None and admission.root == Path(dump):
+        # A failed/interrupted load must not leave a reusable receipt for the old DB state.
+        state_path(run_dir, platform.ib).unlink(missing_ok=True)
+    else:
+        admission = None
     result = {"action": "full" if files is None else "partial", "files": len(files or [])}
     if files is None and not platform.ibcmd_usable():
         result["loadNote"] = "полная загрузка Конфигуратором: ibcmd нет, с ним втрое быстрее"
@@ -375,5 +381,7 @@ def _load(platform, run_dir, dump, files, extension, state, new_state, modules=N
     result["update"] = sec
     if rc:
         raise InfraError(f"обновление конфигурации БД: rc={rc} {out[-500:]}", code="platform-failed")
+    if admission is not None and not admission.stable():
+        raise InfraError("Источник изменился при загрузке базы", code="input-changed")
     save_state(run_dir, {**(state or {}), **new_state}, platform.ib)
     return result

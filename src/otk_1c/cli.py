@@ -21,10 +21,10 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, config, lang, model
+from . import __version__, analyzers, checks, config, critical, lang, model
 from .errors import InfraError
 from .extras import availability, console, controls, mcp, scaffold, techlog
-from .gate import collect as collect_mod, doctor, output, pipeline, reasons, report, report_html, runner
+from .gate import collect as collect_mod, doctor, output, pipeline, reasons, report, report_html, runner, verification
 from .integrations import ci as ci_mod, hook, platform_tools as pt_mod
 from .probes import build, designer_check, syntax
 from .probes.platform import Platform, find_platform, ib_path, platform_version
@@ -160,6 +160,7 @@ def cmd_collect(a):
     plan["notes"] = pipeline.plan_notes(cfg, getattr(a, "parent", None))      # как в gate
     plan["notes"] += pipeline.resolve_queries(plan, repo, cfg, workspace.run_dir(cfg, repo),
                                               log=lambda m: print(m, file=sys.stderr))
+    critical.record(plan, cfg)
     text = collect_mod.dumps(plan)
     log = sys.stdout
     if a.out == "-":
@@ -188,6 +189,8 @@ def _plan_path(a, cfg, repo):
     plan_path = Path(a.plan) if a.plan else workspace.latest_plan(workspace.run_dir(cfg, repo))
     if not plan_path.is_file():
         raise InfraError(f"нет плана {plan_path}: сначала otk collect или gate", code="no-plan")
+    if json.loads(plan_path.read_text(encoding="utf-8")).get("parentDigest"):
+        raise InfraError("План со снимком parent: повторите gate для пересчёта шагов", code="input-changed")
     return plan_path
 
 
@@ -200,7 +203,11 @@ def cmd_static(a):
         print(config.NO_PARENT, file=sys.stderr)
     result = pipeline.static_step(repo, cfg, plan_path.parent, plan_path)
     findings, an_info, deps = result["findings"], result["analyzerInfo"], result["dependents"]
-    src = json.loads(plan_path.read_text(encoding="utf-8"))["source"]
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    src = plan["source"]
+    if checks.modes(cfg)[0]["analyzers"] == "on" and "bslls" in analyzers.selected(
+            cfg["environment"], plan.get("sourceFormat"))[0]:
+        plan["requireBslls"] = True
     out = plan_path.with_name("static.json")
     t1, t2, t3 = result["index"], result["checks"], result["analyzers"]
     fails = [f for f in findings if f["severity"] == "error"]
@@ -215,6 +222,10 @@ def cmd_static(a):
           f"предупреждений {len(warns)}, зависимых модулей {len(deps)} -> {out}")
     for f in fails + warns:
         print(f"  {f['severity']:4} {src}/{f['module']}:{f['line']}: {f['message']}")
+    if plan.get("requireBslls") and verification.bslls_gaps(plan, result):
+        return 2
+    if any(i.get("reasonCode") == "critical-rule-unchecked" for i in result.get("infra", [])):
+        return 2
     return 1 if fails else 0
 
 
@@ -401,7 +412,7 @@ def _report_data(a):
         return None, run_dir, repo
     plan = json.loads((run_dir / "otk.json").read_text(encoding="utf-8"))
     report.require_plan_schema(plan)
-    summary = report.from_files(run_dir, tree=lambda: workspace.tree_root(repo, plan, run_dir))
+    summary = report.from_revision(repo, plan, run_dir)
     head_dir = plan.get("headDir")
     output.write(summary, run_dir, Path(head_dir) if head_dir else repo)
     return summary, run_dir, repo
@@ -470,7 +481,13 @@ def _gate_run(a, repo, cfg):
     """Прогон gate по ключам: (сводка, каталог прогона); журнал — в stdout."""
     run_dir = workspace.new_run(cfg, repo)
     opts = pipeline.GateOptions(a.base, a.head, a.worktree, a.source, head_dir=a.dir, base_dir=a.base_dir,
-                                vendor=a.vendor, static_only=a.static_only, fast=a.fast,
+                                history_days=getattr(a, "history_days", None),
+                                managed_checkout=getattr(a, "managed_checkout", False),
+                                staged=getattr(a, "staged", False),
+                                exclusive_checkout=getattr(a, "exclusive_checkout", False),
+                                include_new=tuple(getattr(a, "include_new", ())),
+                                strict_ci=getattr(a, "strict_ci", False), vendor=a.vendor,
+                                static_only=a.static_only, fast=a.fast,
                                 all_scenarios=a.all_scenarios, designer=a.designer)
     return pipeline.gate_run(repo, cfg, run_dir, opts, log=lambda m: print(m, flush=True)), run_dir
 
@@ -798,6 +815,19 @@ def _add_report(sub):
     _open_arg(rp)
 
 
+def cmd_history_prune(a):
+    from .gate import history
+    print(history.prune(Path(a.repo), a.days))
+    return 0
+
+
+def _add_history_prune(sub):
+    p = sub.add_parser("history-prune", help="удалить истёкшие записи локальной истории ОТК")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--days", type=int, required=True)
+    p.set_defaults(func=cmd_history_prune)
+
+
 def _add_gate(sub):
     gt = sub.add_parser("gate", help="вся проверка: collect -> static -> build/run -> сводка; код 0/1/2")
     gt.set_defaults(func=cmd_gate)
@@ -819,7 +849,15 @@ def _add_gate(sub):
     gg = gt.add_mutually_exclusive_group()
     gg.add_argument("--head", default="HEAD")
     gg.add_argument("--worktree", action="store_true", help="проверить незакоммиченные изменения (git stash create)")
+    gg.add_argument("--staged", action="store_true", help="проверить точное дерево Git-индекса")
+    gt.add_argument("--history-days", type=int, help="хранить снимок и вердикт указанное число дней")
+    gt.add_argument("--managed-checkout", action="store_true", help="переиспользовать изолированный каталог ОТК")
+    gt.add_argument("--exclusive-checkout", action="store_true",
+                    help="владелец гарантирует отсутствие других писателей до завершения gate")
+    gt.add_argument("--include-new", action="append", default=[], metavar="PATH",
+                    help="добавить выбранный новый файл исходников в снимок --worktree")
     gt.add_argument("--source")
+    gt.add_argument("--strict-ci", action="store_true", help="ненулевой код при неполном покрытии")
     gt.add_argument("--static-only", action="store_true", help="без проб в базе")
     gt.add_argument("--fast", action="store_true", help="не запускать пробы, если статика нашла ошибки")
     gt.add_argument("--designer", action="store_true",
@@ -988,7 +1026,7 @@ def _add_help(sub):
 
 
 # подкоманды в порядке справки otk -h
-COMMANDS = (_add_collect, _add_static, _add_build, _add_run, _add_report, _add_gate, _add_controls,
+COMMANDS = (_add_history_prune, _add_collect, _add_static, _add_build, _add_run, _add_report, _add_gate, _add_controls,
             _add_designer_check, _add_ci, _add_pt, _add_hook, _add_scaffold, _add_console, _add_tj, _add_mcp,
             _add_doctor, _add_availability, _add_platform_help, _add_help)
 
@@ -1028,6 +1066,11 @@ def _normalize(a, ap):
     for opt in ("dir", "base_dir", "parent"):      # указан каталог проекта EDT — берём его src
         if getattr(a, opt, None):
             setattr(a, opt, str(layout.source_root(getattr(a, opt))))
+    if a.cmd == "gate":
+        if a.include_new and not a.worktree:
+            ap.error("--include-new требует --worktree")
+        if (a.staged or a.exclusive_checkout or a.managed_checkout) and (a.dir or a.vendor):
+            ap.error("--staged и --exclusive-checkout требуют Git-источник")
     if a.cmd in ("collect", "gate"):
         if a.base_dir and not a.dir:
             ap.error(f"{a.cmd}: --base-dir — только вместе с --dir")

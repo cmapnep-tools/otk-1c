@@ -56,6 +56,27 @@ class TestSources(unittest.TestCase):
         write(r, "CommonModules/М/Ext/Module.bsl", HEAD_MODULE)
         return r
 
+    def test_git_only_static_does_not_materialize_and_strict_cli_rejects_gap(self):
+        repo = self._repo()
+        write(repo, "CommonModules/М/Ext/Module.bsl",
+              "Процедура Новая() Экспорт\nКонецПроцедуры\n")
+        cfg = config.load(repo, {})
+        cfg.setdefault("checks", {}).update({"analyzers": "off", "platform-api": "off"})
+        cfg["environment"]["runDir"] = str(self.tmp / "runs")
+        with mock.patch.object(workspace, "materialize", side_effect=AssertionError("unnecessary extraction")):
+            pipeline.gate_run(repo, cfg, self.tmp / "static", pipeline.GateOptions(
+                "HEAD", worktree=True, static_only=True), log=lambda _: None)
+        proc = subprocess.run(
+            [sys.executable, "-m", "otk_1c", "gate", "--repo", str(repo), "--base", "HEAD", "--worktree",
+             "--strict-ci", "--json", "--run-dir", str(self.tmp / "strict"),
+             "--set", 'checks.analyzers="off"', "--set", 'checks.platform-api="off"'],
+            capture_output=True, encoding="utf-8", timeout=45,
+        )
+        result = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, result["code"])
+        self.assertEqual(result["code"], 2, result)
+        self.assertTrue(result["notChecked"] or result["uncovered"], result)
+
     def test_root_source_detected(self):
         r = self._repo()
         cfg = config.load(r)
@@ -221,9 +242,15 @@ class TestSources(unittest.TestCase):
         rel = "CommonModules/М/Ext/Module.bsl"
         cfg = config._merge(config.load(repo), {"checks": {"analyzers": "off", "platform-api": "off"}})
         self.assertEqual(revision.read_head(repo, plan)(rel).splitlines(), expected.splitlines())
-        with mock.patch.object(pipeline.static, "run", wraps=pipeline.static.run) as check:
+        static_run = pipeline.static.run
+
+        def check_snapshot(repo, plan, ix, read, *args, **kwargs):
+            self.assertEqual(read(rel).splitlines(), expected.splitlines())
+            return static_run(repo, plan, ix, read, *args, **kwargs)
+
+        with mock.patch.object(pipeline.static, "run", side_effect=check_snapshot) as check:
             pipeline.static_step(repo, cfg, run_dir, run_dir / "otk.json")
-        self.assertEqual(check.call_args.args[3](rel).splitlines(), expected.splitlines())
+        check.assert_called_once()
         tree = workspace.tree_root(repo, plan, run_dir)
         self.assertNotEqual(tree, repo)
         self.assertEqual((tree / rel).read_text(encoding="utf-8-sig").splitlines(), expected.splitlines())
