@@ -30,14 +30,24 @@ def _lock_dir(repo):
     return Path(common) / "otk-history-locks"
 
 
+def _open_slot(path):
+    try:
+        return path.open("a+b")
+    except OSError as exc:
+        raise InfraError(f"Не удалось открыть файл блокировки истории {path}: {exc}") from exc
+
+
 @contextmanager
 def pin(repo, snapshot, base):
     """Each simultaneous reader takes its own reusable OS-locked slot in the common Git dir."""
     locks = _lock_dir(repo)
-    locks.mkdir(exist_ok=True)
+    try:
+        locks.mkdir(exist_ok=True)
+    except OSError as exc:
+        raise InfraError(f"Не удалось создать каталог блокировок истории {locks}: {exc}") from exc
     number = 0
     while True:
-        with (locks / str(number)).open("a+b") as lock:
+        with _open_slot(locks / str(number)) as lock:
             if try_lock(lock):
                 ref = f"refs/otk/active/history/{number}"
                 _write(repo, "update-ref", "--stdin", data=(
@@ -58,7 +68,7 @@ def _release_abandoned(repo):
     for path in locks.iterdir():
         if not path.name.isascii() or not path.name.isdecimal():
             continue
-        with path.open("a+b") as lock:
+        with _open_slot(path) as lock:
             if try_lock(lock):
                 prefix = f"refs/otk/active/history/{path.name}/"
                 rows = gitdiff.git(repo, "for-each-ref", "--format=%(refname) %(objectname)", prefix)

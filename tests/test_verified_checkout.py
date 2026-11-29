@@ -16,6 +16,15 @@ class TestCheckout(unittest.TestCase):
     def setUp(self):
         if os.environ.get("OTK_TEST_GIT") != "1":
             self.skipTest("требуется OTK_TEST_GIT=1")
+        self.enterContext(patch.dict(os.environ))
+        # Git's repository-local environment would redirect commands away from the fixture.
+        for name in (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE",
+            "GIT_NAMESPACE", "GIT_NO_REPLACE_OBJECTS", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX",
+            "GIT_QUARANTINE_PATH", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_WORK_TREE",
+        ):
+            os.environ.pop(name, None)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -86,8 +95,12 @@ class TestCheckout(unittest.TestCase):
         write(self.src, "Configuration.xml", CONFIG)
         write(self.src, "CommonModules/М.xml", FLAGS)
         write(self.src, self.module, "saved sparse module")
-        tree = checkout.index_tree(self.repo, ())
+        new = "src/cf/new sparse note.txt"
+        write(self.repo, new, "selected outside sparse patterns")
+        checkout.validate_selection(self.repo, "src/cf", (new,))
+        tree = checkout.index_tree(self.repo, (new,))
         self.assertEqual(gitdiff.git(self.repo, "show", tree + ":" + path).lstrip("\ufeff"), "saved sparse module")
+        self.assertIn(new, gitdiff.git(self.repo, "ls-tree", "-r", "--name-only", tree).splitlines())
         self.assertEqual(checkout.index_tree(self.repo), staged)
 
     def test_filtered_working_input_is_rejected(self):
@@ -95,6 +108,47 @@ class TestCheckout(unittest.TestCase):
         with self.assertRaisesRegex(gitdiff.GitError, "unsupported Git attribute"):
             checkout.index_tree(self.repo, ())
         self.assertTrue(checkout.index_tree(self.repo))
+
+    def test_linked_worktree_uses_its_own_staged_index(self):
+        linked = self.root / "linked"
+        run(self.repo, "worktree", "add", "--detach", str(linked), "HEAD")
+        path = "src/cf/" + self.module
+        write(linked, path, "linked staged")
+        run(linked, "add", "--", path)
+        write(linked, path, "linked saved")
+
+        tree = checkout.index_tree(linked)
+        self.assertNotEqual(tree, checkout.index_tree(self.repo))
+        self.assertEqual(gitdiff.git(linked, "show", tree + ":" + path).lstrip("\ufeff"), "linked staged")
+        saved = checkout.index_tree(linked, ())
+        self.assertEqual(gitdiff.git(linked, "show", saved + ":" + path).lstrip("\ufeff"), "linked saved")
+        self.assertEqual(checkout.index_tree(linked), tree)
+
+    def test_filter_state_names_are_checked_against_driver_configuration(self):
+        staged = checkout.index_tree(self.repo)
+        write(self.src, ".gitattributes", "*.bsl -filter\n")
+        self.assertEqual(checkout.index_tree(self.repo, ()), staged)
+        for value in ("unset", "unspecified"):
+            with self.subTest(value=value):
+                write(self.src, ".gitattributes", f"*.bsl filter={value}\n")
+                run(self.repo, "config", f"filter.{value}.required", "true")
+                try:
+                    with self.assertRaisesRegex(gitdiff.GitError, "unsupported Git attribute filter"):
+                        checkout.index_tree(self.repo, ())
+                    self.assertEqual(checkout.index_tree(self.repo), staged)
+                finally:
+                    run(self.repo, "config", "--remove-section", f"filter.{value}")
+
+    def test_inactive_filter_named_unspecified_is_allowed(self):
+        staged = checkout.index_tree(self.repo)
+        run(self.repo, "config", "filter.unspecified.smudge", "unused")
+        write(self.src, ".gitattributes", "*.bsl filter=unspecified\n")
+        self.assertEqual(checkout.index_tree(self.repo, ()), staged)
+        run(self.repo, "config", "filter.unspecified.required", "true")
+        write(self.src, ".gitattributes", "*.bsl !filter\n")
+        self.assertEqual(checkout.index_tree(self.repo, ()), staged)
+        (self.src / ".gitattributes").unlink()
+        self.assertEqual(checkout.index_tree(self.repo, ()), staged)
 
     def test_worktree_always_requests_content_refresh(self):
         # A normal unchanged input still requires content processing on each
@@ -104,6 +158,7 @@ class TestCheckout(unittest.TestCase):
             self.assertEqual(first, checkout.index_tree(self.repo, ()))
         refresh = [c for c in git.call_args_list if "--renormalize" in c.args]
         self.assertEqual(len(refresh), 2)
+        self.assertTrue(all("--pathspec-from-file=-" not in call.args for call in refresh))
         with patch.object(checkout, "_check_working_inputs", side_effect=AssertionError("worktree read")):
             self.assertEqual(first, checkout.index_tree(self.repo))
 
@@ -124,7 +179,7 @@ class TestCheckout(unittest.TestCase):
         run(self.repo, "add", ".")
         write(self.repo, names[0], "new")
         (self.repo / names[1]).unlink()
-        new = "src/cf/new [2].txt"
+        new = "src/cf/новое [2].txt"
         write(self.repo, new, "selected")
         checkout.validate_selection(self.repo, "src/cf", (new,))
         tree = checkout.index_tree(self.repo, (new,))
@@ -142,6 +197,41 @@ class TestCheckout(unittest.TestCase):
         name = "src/cf/notes/new.txt"
         with self.assertRaisesRegex(gitdiff.GitError, name):
             checkout.validate_selection(self.repo, "src/cf", (name,))
+
+    @unittest.skipIf(os.name == "nt", "имена POSIX с байтами вне UTF-8")
+    def test_selection_preserves_raw_filename_bytes(self):
+        raw = b"src/cf/note-\xff.txt"
+        name = os.fsdecode(raw)
+        (self.repo / name).write_bytes(b"ordinary file")
+        checkout.validate_selection(self.repo, "src/cf", (name,))
+        tree = checkout.index_tree(self.repo, (name,))
+        entries = checkout._git_bytes(self.repo, "ls-tree", "-r", "--name-only", "-z", tree)
+        self.assertIn(raw, entries.split(b"\0"))
+
+    def test_selected_path_is_rechecked_before_add(self):
+        name = "src/cf/notes"
+        write(self.repo, name, "ordinary file")
+        checkout.validate_selection(self.repo, "src/cf", (name,))
+        (self.repo / name).unlink()
+        (self.repo / name).mkdir()
+        with self.assertRaisesRegex(gitdiff.GitError, name):
+            checkout.index_tree(self.repo, (name,))
+
+    def test_selected_path_must_be_in_the_resulting_index(self):
+        name = "src/cf/new.txt"
+        write(self.repo, name, "ordinary file")
+        read_entries = checkout._index_entries
+        observed = []
+
+        def entries(repo, env):
+            actual = read_entries(repo, env)
+            observed.append(actual)
+            return observed[0]
+
+        with patch.object(checkout, "_index_entries", side_effect=entries):
+            with self.assertRaisesRegex(gitdiff.GitError, "частный индекс"):
+                checkout.index_tree(self.repo, (name,))
+        self.assertIn(os.fsencode(name), {path for _, path in observed[1]})
 
     def test_worktree_removes_file_replaced_by_directory(self):
         name = "src/cf/notes"
@@ -283,6 +373,25 @@ class TestCheckout(unittest.TestCase):
         self.assertEqual(path, self.repo)
         self.assertEqual(result["infra"][-1]["reasonCode"], "input-changed")
 
+    def test_checkout_detects_moved_source_directory(self):
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+
+        def move_source():
+            temporary = self.src.with_name(self.src.name + "-temporary")
+            self.src.rename(temporary)
+            temporary.rename(self.src)
+
+        path, result = self.gate(opts, move_source)
+        self.assertEqual(path, self.repo)
+        self.assertEqual(result["infra"][-1]["reasonCode"], "input-changed")
+
+    def test_reports_inside_repo_use_isolation_without_input_change(self):
+        self.cfg["environment"]["runDir"] = str(self.repo / "runs")
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        path, result = self.gate(opts)
+        self.assertNotEqual(path, self.repo)
+        self.assertFalse(result["infra"])
+
     def test_staged_parent_change_invalidates_verdict(self):
         opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
         _, result = self.gate(opts, lambda: run(self.repo, "commit", "-qm", "moved parent"))
@@ -320,8 +429,12 @@ class TestCheckout(unittest.TestCase):
         write(self.repo, ".gitattributes", "*.txt text eol=crlf\n")
         (self.src / "transformed.txt").write_bytes(b"a\r\n")
         run(self.repo, "add", ".")
-        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
-        self.assertNotEqual(self.gate(opts)[0], self.repo)
+        for mode in ("staged", "worktree"):
+            with self.subTest(mode=mode):
+                opts = pipeline.GateOptions(base="HEAD", exclusive_checkout=True, **{mode: True})
+                tree, verdict = self.gate(opts)
+                self.assertNotEqual(tree, self.repo)
+                self.assertFalse(verdict["infra"])
 
     def test_interrupted_verification_does_not_publish(self):
         opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)

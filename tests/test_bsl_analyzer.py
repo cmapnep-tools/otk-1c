@@ -215,6 +215,42 @@ class RunTest(unittest.TestCase):
                          ["out-after", "out-after-critical", "out-before"])
         self.assertEqual([f["check"] for f in findings], ["bsla:SelfAssign"])
 
+    def test_critical_ignored_authors_with_and_without_baseline(self):
+        native = self.tmp / "bsl-analyzer.toml"
+        key = "bsla:UnresolvedMethodCall"
+        for baseline in (False, True):
+            content = '[analysis]\nignored_authors = ["Ignored Author"]\n'
+            if baseline:
+                content += '[diagnostics.baseline]\npath = "external.json"\n'
+            native.write_text(content, encoding="utf-8")
+
+            def analyze(*args, baseline=baseline):
+                config = tomllib.loads(args[3].read_text(encoding="utf-8"))
+                if args[5].name.endswith("-critical"):
+                    self.assertNotIn("ignored_authors", config.get("analysis", {}))
+                    self.assertNotIn("baseline", config.get("diagnostics", {}))
+                else:
+                    self.assertEqual(config["analysis"]["ignored_authors"], ["Ignored Author"])
+                    self.assertEqual("baseline" in config.get("diagnostics", {}), baseline)
+                found, error = fake_analyze(*args)
+                if config.get("analysis", {}).get("ignored_authors"):
+                    for rel in found:
+                        found[rel] = [d for d in found[rel] if d["code"] != "UnresolvedMethodCall"]
+                return found, error
+
+            for critical in ((), {"UnresolvedMethodCall"}):
+                with self.subTest(baseline=baseline, critical=critical), mock.patch.object(
+                        bsl_analyzer, "_analyze", side_effect=analyze), mock.patch.object(
+                        bsl_analyzer, "rule_ids", return_value=["UnresolvedMethodCall", "SelfAssign"]):
+                    findings, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                        [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp,
+                        critical_rules=critical)
+                    self.assertEqual(info.get("criticalChecked", False), bool(critical), info)
+                    self.assertEqual([f["criticalOrigins"][key] for f in findings if f["check"] == key],
+                                     [["existing"], ["new"]] if critical else [])
+                    self.assertEqual([f["check"] for f in findings if f["check"] != key], ["bsla:SelfAssign"])
+                    self.assertEqual(native.read_text(encoding="utf-8"), content)
+
     def test_native_baseline_profiles_fail_closed(self):
         (self.tmp / "bsl-analyzer.toml").write_text(
             '[diagnostics.baseline]\npath = "external.json"\n', encoding="utf-8")

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from _fs import rmtree_force
 from otk_1c.gate import collect
@@ -57,6 +58,16 @@ def write(root, rel, text):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"\xef\xbb\xbf" + text.replace("\n", "\r\n").encode("utf-8"))
 
+
+
+class TestChangePaths(unittest.TestCase):
+    def test_source_paths_require_utf8(self):
+        with patch.object(gitdiff.subprocess, "run") as run_git:
+            run_git.return_value = subprocess.CompletedProcess([], 0, b"M\0src/\xff.bsl\0", b"")
+            with self.assertRaisesRegex(gitdiff.GitError, "UTF-8"):
+                gitdiff.changes(Path.cwd(), "base", "head", "src/")
+            run_git.return_value.stdout = "M\0src/М\ufffd.bsl\0".encode("utf-8")
+            self.assertEqual(gitdiff.changes(Path.cwd(), "base", "head", "src/")[0].path, "src/М\ufffd.bsl")
 
 
 class TestSourceAtRoot(unittest.TestCase):

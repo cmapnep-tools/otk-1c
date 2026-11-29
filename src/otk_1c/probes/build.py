@@ -333,7 +333,11 @@ def _load(platform, run_dir, dump, files, extension, state, new_state, modules=N
     admission = workspace.verified_checkout.get()
     if admission is not None and admission.root == Path(dump):
         # A failed/interrupted load must not leave a reusable receipt for the old DB state.
-        state_path(run_dir, platform.ib).unlink(missing_ok=True)
+        receipt = state_path(run_dir, platform.ib)
+        try:
+            receipt.unlink(missing_ok=True)
+        except OSError as exc:
+            raise InfraError(f"Не удалось удалить файл состояния копии ИБ {receipt}: {exc}") from exc
     else:
         admission = None
     result = {"action": "full" if files is None else "partial", "files": len(files or [])}

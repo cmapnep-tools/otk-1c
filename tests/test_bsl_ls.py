@@ -63,11 +63,12 @@ class TestLayout(unittest.TestCase):
             _, problem = bsl_ls.critical_config(root / "missing", root / "config.json", root, {"SelfAssign"})
             self.assertIn("не найдена конфигурация jpackage", problem)
 
-    def test_level_filter_without_critical_rules_preserves_project_profile(self):
+    def test_filters_without_critical_rules_preserve_project_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             config = root / "project.json"
-            original = '{"diagnostics": {"minimumLSPDiagnosticLevel": "Error"}}'
+            original = json.dumps({"diagnostics": {"minimumLSPDiagnosticLevel": "Error",
+                                                   "subsystemsFilter": {"include": ["Other"]}}})
             config.write_text(original, encoding="utf-8")
 
             def analyze(exe, selected, work, timeout):
@@ -82,9 +83,15 @@ class TestLayout(unittest.TestCase):
             self.assertNotIn("error", info)
             self.assertNotIn("criticalChecked", info)
 
-    def test_critical_level_filter_requires_full_severity_range(self):
-        for level in ("Error", "Warning", "Information", "Hint", "Unknown", None):
-            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+    def test_critical_filters_require_full_coverage(self):
+        cases = [("minimumLSPDiagnosticLevel", level, level == "Hint")
+                 for level in ("Error", "Warning", "Information", "Hint", "Unknown", None)]
+        cases += [("subsystemsFilter", value, allowed) for value, allowed in (
+            ({"include": ["Other"]}, False), ({"exclude": ["Test"]}, False), (None, False),
+            ({}, True), ({"include": [], "exclude": []}, True),
+        )]
+        for setting, value, allowed in cases:
+            with self.subTest(setting=setting, value=value), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 launcher = root / "bsl-language-server.exe"
                 launcher.touch()
@@ -95,8 +102,7 @@ class TestLayout(unittest.TestCase):
                 with zipfile.ZipFile(app / "server.jar", "w") as archive:
                     archive.writestr("BOOT-INF/classes/com/github/_1c_syntax/bsl/"
                                      "languageserver/configuration/schema.json", json.dumps(schema))
-                data = {"diagnostics": {"minimumLSPDiagnosticLevel": level,
-                                        "parameters": {"UsingModalWindows": False}}}
+                data = {"diagnostics": {setting: value, "parameters": {"UsingModalWindows": False}}}
                 config = root / "project.json"
                 original = json.dumps(data)
                 config.write_text(original, encoding="utf-8")
@@ -106,11 +112,11 @@ class TestLayout(unittest.TestCase):
                                          lambda r: AFTER if r.endswith(".bsl") else None,
                                          config=config, critical_rules={"UsingModalWindows"})
                 self.assertEqual(config.read_text(encoding="utf-8"), original)
-                if level == "Hint":
+                if allowed:
                     self.assertTrue(info.get("criticalChecked"), info)
                     self.assertTrue(run.called)
                 else:
-                    self.assertIn("minimumLSPDiagnosticLevel", info["error"])
+                    self.assertIn(setting, info["error"])
                     self.assertNotIn("criticalChecked", info)
                     run.assert_not_called()
 
@@ -359,6 +365,25 @@ class TestLayout(unittest.TestCase):
 
 @unittest.skipUnless(EXE.exists(), "OTK_TEST_BSLLS не задана или файла нет")
 class TestBslLs(unittest.TestCase):
+    def test_critical_subsystems_filter_native_distribution(self):
+        for subsystem_filter in ({"include": ["Other"]}, {"include": [], "exclude": []}):
+            with self.subTest(subsystem_filter=subsystem_filter), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config = root / "project.json"
+                config.write_text(json.dumps({"diagnostics": {"mode": "only", "subsystemsFilter": subsystem_filter,
+                                                              "parameters": {"SelfAssign": True}}}), encoding="utf-8")
+                entry = {"path": "CommonModules/Test/Ext/Module.bsl"}
+                findings, info = bsl_ls.run(EXE, root, [entry], lambda r: BEFORE if r.endswith(".bsl") else None,
+                                            lambda r: AFTER if r.endswith(".bsl") else None,
+                                            config=config, critical_rules={"SelfAssign"})
+                if subsystem_filter["include"]:
+                    self.assertIn("subsystemsFilter", info["error"])
+                    self.assertNotIn("criticalChecked", info)
+                else:
+                    self.assertTrue(info.get("criticalChecked"), info)
+                    self.assertEqual([f["criticalOrigins"]["bslls:SelfAssign"] for f in findings],
+                                     [["existing"], ["new"]])
+
     def test_critical_level_filter_native(self):
         for level in ("Error", "Hint"):
             with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:

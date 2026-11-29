@@ -36,7 +36,12 @@ def lease(repo, cfg):
         raise InfraError(f"Не удалось прочитать отметку владельца {owner_path}: {exc}", code="config-invalid") from exc
     if not owned:
         raise InfraError(f"Не удалось подтвердить владельца служебного каталога: {owner_path}", code="config-invalid")
-    with (slot / "lease").open("a+b") as lock:
+    lease_path = slot / "lease"
+    try:
+        lock = lease_path.open("a+b")
+    except OSError as exc:
+        raise InfraError(f"Не удалось открыть файл блокировки {lease_path}: {exc}", code="config-invalid") from exc
+    with lock:
         if not try_lock(lock):
             raise InfraError("Служебный каталог занят другим прогоном", code="checkout-busy")
         yield slot  # Git revisions are retained by the gate's common repository lease.
@@ -55,9 +60,8 @@ def prepare(repo, plan, run_dir, slot):
     stamp = None
     try:
         marker = ready.read_bytes()
-        if (marker.startswith((source.oid + " ").encode()) and root.is_dir()
-                and all(checkout._directory(p) for p in (root, *root.parents) if p.is_relative_to(tree))):
-            stamp = checkout._stamp(root, source)
+        if marker.startswith((source.oid + " ").encode()):
+            stamp = checkout._stamp(root, source, tree)
     except OSError:
         marker = b""
     if not stamp or marker != f"{source.oid} {stamp}".encode():
@@ -66,10 +70,7 @@ def prepare(repo, plan, run_dir, slot):
         except OSError as exc:
             raise InfraError(f"Не удалось восстановить служебный каталог {slot}: {exc}",
                              code="input-changed") from exc
-    admission = checkout.Admission(repo, plan["headSha"], src, run_dir, source, stamp)
-    admission.tree = tree
-    admission.root = root
-    return admission
+    return checkout.Admission(repo, plan["headSha"], src, run_dir, source, stamp, tree=tree)
 
 
 def _rebuild(repo, plan, slot, tree, root, ready, source):
@@ -84,7 +85,7 @@ def _rebuild(repo, plan, slot, tree, root, ready, source):
     times = workspace.materialization_times.get()
     if times is not None:
         times.append(time.perf_counter() - start)
-    stamp = checkout._stamp(root, source)
+    stamp = checkout._stamp(root, source, tree)
     if not stamp or not checkout._raw_matches(root, source):
         raise InfraError("Служебный каталог не совпадает со снимком Git", code="input-changed")
     tmp = slot / "ready.tmp"

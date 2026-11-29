@@ -18,9 +18,9 @@ import _faults
 from _fs import rmtree_force
 from otk_1c import config
 from otk_1c.errors import InfraError
-from otk_1c.gate import collect, pipeline, report
+from otk_1c.gate import collect, history, pipeline, report
 from otk_1c.probes import build, platform
-from otk_1c.sources import gitdiff, parent_input, revision, workspace
+from otk_1c.sources import gitdiff, managed, parent_input, revision, workspace
 from test_collect import BASE_MODULE, CONFIG, FLAGS, HEAD_MODULE, run, write
 from test_dirdiff import FakePlatform
 
@@ -127,6 +127,59 @@ class TestSources(unittest.TestCase):
             self.assertTrue(parent_input.matches(parent, digest))
             original.write_bytes(b"changed")
             self.assertFalse(parent_input.matches(parent, digest))
+
+    def test_parent_rejects_change_to_file_already_read(self):
+        parent = self.tmp / "parent"
+        write(parent, "a.txt", "initial")
+        write(parent, "b.txt", "other")
+        with ExitStack() as leases:
+            _, digest = parent_input.capture(parent, leases)
+
+        original_open = Path.open
+
+        def open_with_change(path, *args, **kwargs):
+            if path == parent / "b.txt":
+                with original_open(parent / "a.txt", "ab") as stream:
+                    stream.write(b"changed")
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", open_with_change), ExitStack() as leases:
+            with self.assertRaises(InfraError) as error:
+                parent_input.capture(parent, leases)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("a.txt", str(error.exception))
+        write(parent, "a.txt", "initial")
+        with mock.patch.object(Path, "open", open_with_change):
+            self.assertFalse(parent_input.matches(parent, digest))
+
+    def test_history_pin_reports_unavailable_lock_paths(self):
+        locks = self.tmp / "locks"
+        locks.touch()
+        with mock.patch.object(history, "_lock_dir", return_value=locks):
+            with self.assertRaisesRegex(InfraError, "каталог блокировок") as error:
+                with history.pin(self.tmp, "snapshot", "base"):
+                    self.fail("entered history lease")
+            self.assertIsInstance(error.exception.__cause__, OSError)
+
+            locks.unlink()
+            (locks / "0").mkdir(parents=True)
+            with self.assertRaisesRegex(InfraError, "файл блокировки") as error:
+                with history.pin(self.tmp, "snapshot", "base"):
+                    self.fail("entered history lease")
+            self.assertIsInstance(error.exception.__cause__, OSError)
+
+    def test_managed_checkout_reports_unavailable_lease_file(self):
+        repo = self.tmp / "repo"
+        base = self.tmp / "runs"
+        slot = base / "checkout-v1"
+        (slot / "lease").mkdir(parents=True)
+        (slot / "owner").write_text(str(repo.resolve()), encoding="utf-8")
+        with mock.patch.object(workspace, "run_dir", return_value=base):
+            with self.assertRaisesRegex(InfraError, "файл блокировки") as error:
+                with managed.lease(repo, {}):
+                    self.fail("entered managed checkout lease")
+        self.assertEqual(error.exception.code, "config-invalid")
+        self.assertIsInstance(error.exception.__cause__, OSError)
 
     def test_worktree_root_dump(self):
         """--worktree: незакоммиченная правка выгрузки в корне попадает в план."""
@@ -650,6 +703,22 @@ class TestSources(unittest.TestCase):
         with self.assertRaisesRegex(InfraError, "указателей Git LFS"):
             build._load(fake, self.tmp, d, None, None, None, {"ib": str(ib)})
         self.assertEqual(calls, [])
+
+    def test_checkout_load_stops_if_previous_receipt_cannot_be_deleted(self):
+        dump = self.tmp / "dump"
+        write(dump, "Configuration.xml", CONFIG)
+        ib = self.tmp / "ib"
+        fake = mock.Mock(ib=ib, connection=None)
+        receipt = build.state_path(self.tmp, ib)
+        receipt.mkdir(parents=True)
+        token = workspace.verified_checkout.set(mock.Mock(root=dump))
+        try:
+            with self.assertRaisesRegex(InfraError, "удалить файл состояния") as error:
+                build._load(fake, self.tmp, dump, None, None, None, {"ib": str(ib)})
+        finally:
+            workspace.verified_checkout.reset(token)
+        self.assertIsInstance(error.exception.__cause__, OSError)
+        self.assertEqual(fake.mock_calls, [])
 
     def test_git_snapshot_preserves_lfs_pointer_and_stops_load(self):
         repo = self._repo()

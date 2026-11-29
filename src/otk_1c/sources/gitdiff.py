@@ -13,12 +13,12 @@ class GitError(Exception):
     pass
 
 
-def git(repo, *args, check=True):
+def git(repo, *args, check=True, errors="replace"):
     r = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "-c", "core.quotepath=false", *args],
                        capture_output=True, stdin=subprocess.DEVNULL)
     if check and r.returncode:
         raise GitError(f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()}")
-    return r.stdout.decode("utf-8", "replace")
+    return r.stdout.decode("utf-8", errors)
 
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -55,7 +55,11 @@ def source_prefix(source_dir):
 
 def changes(repo, base, head, prefix):
     """Изменённые файлы под prefix (source_prefix: путь от корня репозитория со слэшем на конце или пусто)."""
-    out = git(repo, "diff", "--name-status", "-M", "-z", *_range_args(base, head), "--", prefix or ".")
+    try:
+        out = git(repo, "diff", "--name-status", "-M", "-z", *_range_args(base, head), "--", prefix or ".",
+                  errors="strict")
+    except UnicodeDecodeError as exc:
+        raise GitError("Имена изменённых файлов в выгрузке должны быть в UTF-8") from exc
     items = out.split("\0")
     result = []
     i = 0

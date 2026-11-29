@@ -9,6 +9,7 @@ from otk_1c import model, public
 from otk_1c.extras import controls
 from otk_1c.gate import output, report, report_html
 from otk_1c.probes.executors import extended_check
+from otk_1c.sources import gitdiff
 
 PLAN = {"base": "a", "head": "b", "source": "src/cf", "modules": [{"path": "CommonModules/М/Ext/Module.bsl"}],
         "queries": [{"id": "q1", "module": "CommonModules/М/Ext/Module.bsl", "line": 5, "complete": False,
@@ -264,6 +265,23 @@ class TestReport(unittest.TestCase):
         self.assertIn(extended_check.UNCOMPARED, report.markdown(s))
         self.assertIn("error platform-api: Метод новее" + extended_check.UNCOMPARED, report.problems(s, "D:/r")[0])
         self.assertIn(extended_check.UNCOMPARED, report.junit(s))
+
+    def test_finding_survives_optional_source_read_error(self):
+        mod = "CommonModules/М/Ext/Module.bsl"
+        static = {"findings": [{"check": "metadata-ref", "severity": "error",
+                                "module": mod, "line": 2, "message": "нет"}]}
+
+        for error_type in (OSError, gitdiff.GitError):
+            with self.subTest(error_type=error_type):
+                def read(path, error_type=error_type):
+                    self.assertEqual(path, mod)
+                    raise error_type("source unavailable")
+
+                summary = report.build(PLAN, static, None, {}, read=read)
+                self.assertEqual(summary["code"], 1)
+                finding, = summary["findings"]
+                self.assertEqual((finding["file"], finding["line"], finding["message"]), (f"src/cf/{mod}", 2, "нет"))
+                self.assertNotIn("text", finding)
 
     def test_object_method_and_code(self):
         """Объект, метод, место для Конфигуратора и строка кода проверенной редакции."""

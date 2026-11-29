@@ -122,6 +122,11 @@ def critical_config(exe, config, work, rules):
         if diagnostics.get("minimumLSPDiagnosticLevel", "Hint") != "Hint":
             return config, ("BSL LS: minimumLSPDiagnosticLevel может скрывать обязательные правила; "
                             "для подтверждения их выполнения требуется Hint или отсутствие фильтра")
+        subsystem_filter = diagnostics.pop("subsystemsFilter", {})
+        if (not isinstance(subsystem_filter, dict)
+                or any(key not in ("include", "exclude") or value != [] for key, value in subsystem_filter.items())):
+            return config, ("BSL LS: непустой или некорректный diagnostics.subsystemsFilter; "
+                            "для обязательных правил требуется анализ всех изменённых модулей")
         if set(rules).intersection(NEEDS_HELP.split(", ")):
             help_dir = (data.get("v8platform") or {}).get("binPath")
             if not help_dir or not (Path(help_dir) / "shcntx_ru.hbk").is_file():

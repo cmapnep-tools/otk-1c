@@ -31,7 +31,7 @@ from .. import __version__, critical, lang, model
 from ..errors import InfraError
 from ..probes.platform import CHECK_MODES
 from ..public import public_summary as public_summary
-from ..sources import bsl, contexts, layout
+from ..sources import bsl, contexts, gitdiff, layout
 from . import reasons, verification
 
 PROBE_FAIL = model.FAIL
@@ -330,7 +330,10 @@ def locate(findings, plan, read=None):
 
     def module(path):
         if path not in parsed:
-            text = read(path) if read else None
+            try:
+                text = read(path) if read else None
+            except (OSError, gitdiff.GitError):
+                text = None
             parsed[path] = bsl.parse(text) if text is not None else None
         return parsed[path]
 
@@ -611,7 +614,7 @@ def head_reader(tree, plan):
 
 def from_revision(repo, plan, run_dir, timings=None, *, verifying=False):
     """Read finding snippets from Git when the executor did not request a directory."""
-    from ..sources import gitdiff, workspace
+    from ..sources import workspace
     from ..sources.git_source import GitSource
 
     if (run_dir / "trees").exists() or plan.get("headDir") or not plan.get("headSha"):

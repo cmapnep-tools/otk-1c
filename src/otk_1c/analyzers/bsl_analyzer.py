@@ -321,11 +321,14 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
     cfg_path = work / "bsl-analyzer.toml"
     cfg_path.write_text(dump_toml(data) + "\n", encoding="utf-8")
     critical_cfg = None
-    if critical_rules and "baseline" in data.get("diagnostics", {}):
-        # Ordinary diagnostics retain the native baseline; the mandatory profile
-        # bypasses it and contributes only the explicitly selected critical rules.
+    analysis = data.get("analysis", {})
+    filters_authors = isinstance(analysis, dict) and "ignored_authors" in analysis
+    if critical_rules and ("baseline" in data["diagnostics"] or filters_authors):
+        # Базовая линия и список авторов действуют только для обычных замечаний.
         critical_data = {**data, "diagnostics": dict(data["diagnostics"])}
-        critical_data["diagnostics"].pop("baseline")
+        critical_data["diagnostics"].pop("baseline", None)
+        if filters_authors:
+            critical_data["analysis"] = {k: v for k, v in analysis.items() if k != "ignored_authors"}
         critical_cfg = work / "bsl-analyzer-critical.toml"
         critical_cfg.write_text(dump_toml(critical_data) + "\n", encoding="utf-8")
     key = hashlib.sha1(str(Path(root).resolve()).lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
