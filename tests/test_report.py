@@ -770,14 +770,14 @@ class TestRequiredContexts(unittest.TestCase):
         missing = "CommonModules/Н/Ext/Module.bsl"
         plan = {**self.plan(reason="changed"), "strictCI": True}
         plan["modules"].append({**plan["modules"][0], "path": missing})
-        details = {"checkedModules": [self.MOD], "missingModules": [missing]}
+        details = {"modules": 1, "checkedModules": [self.MOD], "missingModules": [missing]}
         static = {"findings": [], "analyzerInfo": {"format": "xml", "bsl-analyzer": details}}
         summary = report.build(plan, static, {}, {})
         self.assertEqual(summary["code"], 2)
         self.assertEqual([item["file"] for item in summary["notChecked"]], [f"{plan['source']}/{missing}"])
         self.assertEqual(summary["verification"]["analyzerModules"], {"bsl-analyzer": 1})
 
-        details.update(checkedModules=[self.MOD, missing], missingModules=[])
+        details.update(modules=2, checkedModules=[self.MOD, missing], missingModules=[])
         self.assertEqual(report.build(plan, static, {}, {})["code"], 0)
 
     def test_closed_by_designer(self):

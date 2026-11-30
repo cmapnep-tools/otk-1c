@@ -38,6 +38,12 @@ POINTER = ("version https://git-lfs.github.com/spec/v1\n"
 
 class TestSources(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ))
+        fixture_env = gitdiff.repo_env()
+        for name in os.environ.keys() - fixture_env.keys():
+            os.environ.pop(name)
+        # Fixture commands must use their own index, even when launched from a Git hook.
+        os.environ.pop("GIT_INDEX_FILE", None)
         self.tmp = Path(tempfile.mkdtemp(prefix="otk-test-"))
 
     def tearDown(self):
