@@ -113,14 +113,25 @@ class TestReport(unittest.TestCase):
                 self.assertIn("[база скрыта]", public.public_text(text))
 
     def test_formatters_redact_raw_summary(self):
+        host = "otk-redaction-test-host.invalid"
+        base = "otk-redaction-test-base"
+        user = "otk-redaction-test-user"
+        password = "otk-redaction-test-password"
         summary = report.build(PLAN, {"findings": [{"check": "x", "severity": "error", "module": "m.bsl",
-                                                    "line": 1, "message": 'Pwd="secret"'}]}, None, {})
-        summary["notes"].append('Srvr="host";Ref="demo";Usr="admin";Pwd="secret";')
-        outputs = [report.markdown(summary), report.brief(summary), str(report.problems(summary, "repo")),
-                   report.junit(summary), str(report.sarif(summary, "repo"))]
-        for rendered in outputs:
-            self.assertNotIn("secret", rendered)
-            self.assertNotIn("host", rendered)
+                                                    "line": 1, "message": "connection failed"}]}, None, {})
+        summary["findings"][0]["message"] = f'Pwd="{password}"'
+        summary["notes"].append(f'Srvr="{host}";Ref="{base}";Usr="{user}";Pwd="{password}";')
+        outputs = {
+            "markdown": report.markdown(summary),
+            "brief": report.brief(summary),
+            "problems": str(report.problems(summary, "repo")),
+            "junit": report.junit(summary),
+            "sarif": str(report.sarif(summary, "repo")),
+        }
+        for name, rendered in outputs.items():
+            with self.subTest(formatter=name):
+                for value in (host, base, user, password):
+                    self.assertNotIn(value, rendered)
 
     def test_error_verdict_and_problems(self):
         static = {"findings": [{"check": "metadata-ref", "severity": "error",
