@@ -35,7 +35,7 @@ from ..gate import pipeline, report
 from ..probes import designer_check
 from ..probes.executors import com, extended_check
 from ..probes.platform import Platform, com_progid, find_platform, install_roots
-from ..sources import gitdiff, layout, workspace
+from ..sources import checkout, gitdiff, layout, workspace
 from . import history
 
 KEYS = ("ibconnection", "db-user", "db-pwd", "v8version")
@@ -390,14 +390,22 @@ def _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id):
         static_cfg = {**cfg, "environment": {**cfg["environment"], "requiredContexts": []}}
         opts = pipeline.GateOptions(base, worktree=True, static_only=True, verify_worktree=True, include_new=selected)
         result = pipeline.gate_run(repo, static_cfg, d / "static", opts, log=lambda _: None)
+        code = result["code"]
+        if code == 0:
+            plan = json.loads((d / "static" / "otk.json").read_text(encoding="utf-8"))
+            sha = plan.get("headSha") if isinstance(plan, dict) else None
+            if not isinstance(sha, str) or not sha:
+                raise InfraError("В отчёте cf-pre нет ревизии проверенного снимка")
+            expected = gitdiff.git(repo, "rev-parse", sha + "^{tree}").strip()
+            if checkout.index_tree(repo, selected) != expected:
+                raise InfraError("Содержимое входов загрузки изменилось во время cf-pre")
         if (list_file and before != list_file.read_bytes()) or selected != _new_inputs(repo, src, before):
             raise InfraError("Состав входов загрузки изменился во время cf-pre")
-        code = result["code"]
         findings = [f for f in result["findings"] if f["severity"] == "error"]
         notes = [item["message"] for item in result["infra"]]
         if code == 2 and not notes:
             notes.append(result.get("verdict", "Статическая проверка не подтверждена"))
-    except (InfraError, gitdiff.GitError, OSError, UnicodeError, subprocess.SubprocessError) as exc:
+    except (InfraError, gitdiff.GitError, OSError, ValueError, subprocess.SubprocessError) as exc:
         code, findings, notes = 2, [], [str(exc)]
     log(f"otk pt cf-pre: код {code}, ошибок {len(findings)}")
     if code:

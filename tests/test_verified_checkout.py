@@ -12,6 +12,13 @@ from otk_1c.sources import checkout, gitdiff, workspace
 from test_collect import BASE_MODULE, CONFIG, FLAGS, HEAD_MODULE, run, write
 
 
+class TestGitEnvironment(unittest.TestCase):
+    def test_repo_env_preserves_custom_index(self):
+        env = {"git_dir": "other", "GIT_WORK_TREE": "other-tree", "Git_Common_Dir": "common",
+               "GIT_OBJECT_DIRECTORY": "objects", "GIT_INDEX_FILE": "selected-index", "PATH": "bin"}
+        self.assertEqual(gitdiff.repo_env(env), {"GIT_INDEX_FILE": "selected-index", "PATH": "bin"})
+
+
 class TestCheckout(unittest.TestCase):
     def setUp(self):
         if os.environ.get("OTK_TEST_GIT") != "1":

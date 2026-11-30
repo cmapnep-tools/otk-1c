@@ -157,6 +157,16 @@ class RunTest(unittest.TestCase):
                             lambda rel: (self.root / rel).read_text(encoding="utf-8-sig"), {}, self.tmp,
                             critical_rules=critical_rules)
 
+    def test_invalid_diagnostics_returns_configuration_error(self):
+        for content in ('diagnostics = []', '[diagnostics]\nparameters = []'):
+            for critical_rules in ((), {"UnresolvedMethodCall"}):
+                with self.subTest(content=content, critical=critical_rules):
+                    (self.tmp / "bsl-analyzer.toml").write_text(content, encoding="utf-8")
+                    findings, info = self.run_bsla(self.base, critical_rules=critical_rules)
+                    self.assertEqual(findings, [])
+                    self.assertIn("ожидается таблица", info["error"])
+                    self.assertEqual(info["checkedModules"], [])
+
     def test_only_new(self):
         findings, info = self.run_bsla(self.base)
         got = sorted((f["check"], f["line"], f["severity"]) for f in findings)
@@ -181,9 +191,11 @@ class RunTest(unittest.TestCase):
         def analyze(*args):
             with open(args[3], "rb") as stream:
                 config = tomllib.load(stream)
+            found, error = original(*args)
             if "baseline" in config.get("diagnostics", {}):
-                return {}, None
-            return original(*args)
+                found = {rel: [d for d in items if d["code"] != "UnresolvedMethodCall"]
+                         for rel, items in found.items()}
+            return found, error
 
         with mock.patch.object(bsl_analyzer, "_analyze", side_effect=analyze) as calls, mock.patch.object(
                 bsl_analyzer, "rule_ids", return_value=["UnresolvedMethodCall", "SelfAssign"]):
@@ -191,10 +203,11 @@ class RunTest(unittest.TestCase):
                 [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp,
                 critical_rules={"UnresolvedMethodCall"})
         self.assertTrue(info.get("criticalChecked"), info)
-        self.assertEqual(len(findings), 2)  # Native baseline still accepts the ordinary new SelfAssign.
-        self.assertEqual(calls.call_count, 3)
-        self.assertEqual(len({call.args[4] for call in calls.call_args_list}), 3)
-        self.assertEqual(len({call.args[5] for call in calls.call_args_list}), 3)
+        self.assertEqual(len(findings), 3)
+        self.assertEqual([f["check"] for f in findings if "criticalOrigins" not in f], ["bsla:SelfAssign"])
+        self.assertEqual(calls.call_count, 4)
+        self.assertEqual(len({call.args[4] for call in calls.call_args_list}), 4)
+        self.assertEqual(len({call.args[5] for call in calls.call_args_list}), 4)
         self.assertEqual([f["criticalOrigins"]["bsla:UnresolvedMethodCall"] for f in findings
                           if "criticalOrigins" in f], [["existing"], ["new"]])
 
@@ -523,6 +536,9 @@ class ChangedFilesTest(unittest.TestCase):
     def test_listed(self):
         cmd = self.cmd([MOD])
         self.assertEqual(cmd[cmd.index("--changed-files") + 1], MOD)
+
+    def test_whole_tree_when_path_contains_comma(self):
+        self.assertNotIn("--changed-files", self.cmd(["CommonModules/A,B/Ext/Module.bsl"]))
 
     def test_whole_tree_when_too_long(self):
         """Вся конфигурация (УНФ — 15 тыс. модулей) в командную строку Windows не помещается: WinError 206."""

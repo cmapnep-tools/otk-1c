@@ -1,4 +1,5 @@
 """Изменения между ревизиями через git: файлы со статусами и изменённые строки."""
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -13,9 +14,20 @@ class GitError(Exception):
     pass
 
 
+def repo_env(env=None):
+    """Keep the caller's index while anchoring repository and object lookup to -C."""
+    location = {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IMPLICIT_WORK_TREE", "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+        "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_QUARANTINE_PATH",
+    }
+    return {key: value for key, value in (os.environ if env is None else env).items()
+            if key.upper() not in location}
+
+
 def git(repo, *args, check=True, errors="replace"):
     r = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "-c", "core.quotepath=false", *args],
-                       capture_output=True, stdin=subprocess.DEVNULL)
+                       capture_output=True, stdin=subprocess.DEVNULL, env=repo_env())
     if check and r.returncode:
         raise GitError(f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()}")
     return r.stdout.decode("utf-8", errors)
@@ -128,7 +140,7 @@ class Blobs:
             return show(self.repo, ref, path)
         if self.proc is None:
             self.proc = subprocess.Popen(["git", "--no-replace-objects", "-C", str(self.repo), "cat-file", "--batch"],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=repo_env())
         self.proc.stdin.write(f"{ref}:{path}\n".encode("utf-8"))
         self.proc.stdin.flush()
         header = self.proc.stdout.readline().decode("utf-8", "replace").split()
@@ -158,7 +170,7 @@ def show(repo, ref, path):
         p = repo / path
         return layout.read_text(p)
     r = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "show", f"{ref}:{path}"], capture_output=True,
-                       stdin=subprocess.DEVNULL)
+                       stdin=subprocess.DEVNULL, env=repo_env())
     if r.returncode:
         return None
     return layout.decode(r.stdout)

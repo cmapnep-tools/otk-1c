@@ -2,7 +2,7 @@
 import shutil
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from ..errors import InfraError
@@ -91,7 +91,14 @@ def _rebuild(repo, plan, slot, tree, root, ready, source):
     stamp = checkout._stamp(root, source, tree)
     if not stamp or not checkout._raw_matches(root, source):
         raise InfraError("Служебный каталог не совпадает со снимком Git", code="input-changed")
-    tmp = slot / "ready.tmp"
-    tmp.write_text(f"{source.oid} {stamp}", encoding="ascii")
-    tmp.replace(ready)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=slot, prefix="ready-", delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(f"{source.oid} {stamp}")
+        tmp.replace(ready)
+    finally:
+        if tmp is not None:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
     return stamp

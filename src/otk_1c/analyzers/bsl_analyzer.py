@@ -97,6 +97,9 @@ def native_config(repo, env, rules):
         wanted = set(bsl_ls.CRITICAL) | set(SEMANTIC)
         params = {r: r in wanted for r in rules}
         sources["основа"] = "встроенный набор (критические правила и семантика)"
+    problem = validate_diagnostics(data)
+    if problem:
+        raise ValueError(problem)
     if params is not None:
         data.setdefault("diagnostics", {})["parameters"] = params
     if env.get("minPlatform"):
@@ -221,8 +224,9 @@ def _analyze(exe, root, rels, cfg_path, cache, out, extension=None, parent=None,
     cmd = [str(exe), "analyze", "-q", "--incremental", "-s", str(root), "-c", str(cfg_path),
            "-w", str(cache), "-r", "sarif", "-o", str(out)]
     changed = ",".join(rels)
-    if len(changed) <= CHANGED_FILES_MAX:   # длиннее — всё дерево: списка из файла анализатор не читает, а
-        cmd += ["--changed-files", changed]   # командная строка Windows — до 32 767 символов (WinError 206)
+    # Запятая в пути ломает список, а длинный список не помещается в командную строку Windows.
+    if len(changed) <= CHANGED_FILES_MAX and all("," not in rel for rel in rels):
+        cmd += ["--changed-files", changed]
     if extension:
         cmd += ["--extension", f"{extension}={root}"] + (["--configuration-root", str(parent)] if parent else [])
     else:
@@ -253,7 +257,19 @@ def protected_modules(root):
             if (d / "Ext" / "Module.bin").exists() and not (d / "Ext" / "Module.bsl").exists()}
 
 
+def validate_diagnostics(data):
+    diagnostics = data.get("diagnostics", {})
+    if not isinstance(diagnostics, dict):
+        return "Некорректная настройка diagnostics: ожидается таблица"
+    if not isinstance(diagnostics.get("parameters", {}), dict):
+        return "Некорректная настройка diagnostics.parameters: ожидается таблица"
+    return None
+
+
 def configure_critical(data, rules, required, complete):
+    problem = validate_diagnostics(data)
+    if problem:
+        return problem
     if not required:
         return None
     unknown = set(required) - set(rules)
@@ -305,19 +321,25 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
     if lay.format != layout.DESIGNER.format:
         return [], {"skipped": "формат EDT bsl-analyzer не поддерживает (метаданные .mdo не загружаются)"}
     excluded = excluded or (lambda rel: False)
+    requested_paths = {m["path"] for m in modules}
     requested = len(modules)
     modules = [m for m in modules if not excluded(m["path"]) and (Path(root) / m["path"]).exists()]
+    missing = sorted(requested_paths - {m["path"] for m in modules})
+    coverage = {"checkedModules": [], "missingModules": sorted(requested_paths)}
     if not modules:
-        return [], {"skipped": "нет модулей"}
+        return [], {"skipped": "нет модулей", **coverage}
     work = Path(work_dir) / "bsla"
     remove_mirror(work / "before")
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     rules = rule_ids(exe)
-    data, sources = native_config(repo, env, rules)
+    try:
+        data, sources = native_config(repo, env, rules)
+    except (ValueError, OSError) as exc:
+        return [], {"error": str(exc), **coverage}
     problem = configure_critical(data, rules, critical_rules, len(modules) == requested)
     if problem:
-        return [], {"error": problem}
+        return [], {"error": problem, **coverage}
     cfg_path = work / "bsl-analyzer.toml"
     cfg_path.write_text(dump_toml(data) + "\n", encoding="utf-8")
     critical_cfg = None
@@ -340,7 +362,7 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
                                  extension, parent, timeout, critical_rules, after)
 
     after, error = analyze(root, rels, "after")
-    info = {"modules": len(modules), "config": sources}
+    info = {"modules": len(modules), "config": sources, **coverage}
     if error:
         info["error"] = error
         return [], info
@@ -368,6 +390,7 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
             remove_mirror(mroot)
     hidden = protected_modules(parent or root) | protected_modules(root)
     findings, dropped = compare_findings(modules, texts, read_head, lay, before, after, hidden, critical_rules)
+    info.update(checkedModules=sorted(rels), missingModules=missing)
     if critical_rules:
         info["criticalChecked"] = True
     if dropped:

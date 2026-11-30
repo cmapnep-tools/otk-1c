@@ -72,6 +72,7 @@ class TestSources(unittest.TestCase):
              "--strict-ci", "--json", "--run-dir", str(self.tmp / "strict"),
              "--set", 'checks.analyzers="off"', "--set", 'checks.platform-api="off"'],
             capture_output=True, encoding="utf-8", timeout=45,
+            env={key: os.environ[key] for key in os.environ if key not in config.ENV_VARS},
         )
         result = json.loads(proc.stdout)
         self.assertEqual(proc.returncode, result["code"])

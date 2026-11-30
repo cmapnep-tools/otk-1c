@@ -7,12 +7,11 @@ def evidence(static, run):
     analyzers = {}
     for name in ("bslls", "bsl-analyzer"):
         details = info.get(name) or {}
-        if name == "bslls":
-            paths = set(details.get("checkedModules", []))
-            if paths:
-                analyzers[name] = len(paths)
-            continue
-        if details.get("modules") and not (details.get("error") or details.get("skipped")):
+        paths = set(details.get("checkedModules", []))
+        if paths:
+            analyzers[name] = len(paths)
+        elif name == "bsl-analyzer" and "checkedModules" not in details and details.get("modules") and not (
+                details.get("error") or details.get("skipped")):
             analyzers[name] = details["modules"]
     api = static.get("apiInfo") or {}
     results = Counter((r.get("executor"), r.get("kind"), r.get("context"), r.get("outcome"))
@@ -36,4 +35,16 @@ def bslls_gaps(plan, static):
         missing.update(expected.difference(detail.get("checkedModules", [])))
     return [{"what": "BSL LS", "file": f"{plan['source']}/{path}",
              "reason": "Нет подтверждения проверки модуля BSL LS", "reasonCode": "other"}
+            for path in sorted(missing)]
+
+
+def bsla_gaps(plan, static):
+    info = static.get("analyzerInfo", {})
+    detail = info.get("bsl-analyzer", {})
+    missing = set(detail.get("missingModules", []))
+    if plan.get("strictCI") and "bsl-analyzer" in info and info.get("format") != "edt":
+        expected = {m["path"] for m in plan["modules"] if m.get("reason") == "changed"}
+        missing.update(expected.difference(detail.get("checkedModules", [])))
+    return [{"what": "bsl-analyzer", "file": f"{plan['source']}/{path}",
+             "reason": "Нет подтверждения проверки модуля bsl-analyzer", "reasonCode": "other"}
             for path in sorted(missing)]

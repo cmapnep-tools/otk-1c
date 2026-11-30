@@ -68,7 +68,7 @@ class GitSource:
             return None
         if self.process is None:
             cmd = ["git", "--no-replace-objects", "-C", str(self.repo), "cat-file", "--batch"]
-            self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=gitdiff.repo_env())
         proc = self.process
         proc.stdin.write(oid + b"\n")
         proc.stdin.flush()

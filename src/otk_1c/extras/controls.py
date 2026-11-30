@@ -23,7 +23,6 @@ import collections
 import copy
 import datetime
 import json
-import os
 import re
 import subprocess
 import tempfile
@@ -54,7 +53,7 @@ class Defect:
 
 def _git_bytes(repo, *args, data=None, env=None):
     r = subprocess.run(["git", "-C", str(repo), *args], input=data, capture_output=True,
-                       env={**os.environ, **(env or {})})
+                       env={**gitdiff.repo_env(), **(env or {})})
     if r.returncode:
         raise gitdiff.GitError(f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace')}")
     return r.stdout

@@ -15,7 +15,7 @@ from .git_source import GitSource
 
 def _git_bytes(repo, *args, env=None, data=b"", allow_no_match=False):
     proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args],
-                          capture_output=True, input=data, env=env)
+                          capture_output=True, input=data, env=gitdiff.repo_env(env))
     if proc.returncode and not (allow_no_match and proc.returncode == 1):
         raise gitdiff.GitError(proc.stderr.decode("utf-8", "replace").strip())
     return proc.stdout
@@ -72,7 +72,8 @@ def index_tree(repo, selected=None):
         if index.exists():
             # Git uses the index timestamp to detect same-tick worktree edits.
             shutil.copy2(index, private)
-        env = {**os.environ, "GIT_INDEX_FILE": str(private)}
+        env = gitdiff.repo_env()
+        env["GIT_INDEX_FILE"] = str(private)
         if selected is not None:
             entries = _index_entries(repo, env)
             new_names = {os.fsencode(name) for name in selected}

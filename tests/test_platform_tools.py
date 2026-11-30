@@ -130,11 +130,54 @@ class PtArgsTest(unittest.TestCase):
         cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
         def change(repo, cfg, run_dir, opts, **kwargs):
             self.assertEqual(set(opts.include_new), {"src/cf/M.xml", "src/cf/M/Ext/Module.bsl"})
+            tree = platform_tools.checkout.index_tree(repo, opts.include_new)
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "otk.json").write_text(json.dumps({"headSha": tree}), encoding="utf-8")
             listing.write_text("Other.bsl", encoding="utf-8")
             return {"code": 0, "infra": [], "findings": []}
+        logs = []
         with patch.object(platform_tools.pipeline, "gate_run", side_effect=change):
-            self.assertEqual(platform_tools.cf_pre(self.tmp, cfg, conn, open_summary=False,
+            self.assertEqual(platform_tools.cf_pre(self.tmp, cfg, conn, logs.append, open_summary=False,
                                                    command_id="1c-platform-tools.cf.loadByList"), 2)
+        self.assertIn("Состав входов загрузки изменился", next((self.tmp / "out").rglob("pt-check.md")).read_text(
+            encoding="utf-8"))
+
+    @unittest.skipUnless(os.environ.get("OTK_TEST_GIT") == "1", "requires Git")
+    def test_cf_pre_checks_snapshot_after_static_report(self):
+        run(self.tmp, "init", "-q")
+        module = self.tmp / "src/cf/Module.bsl"
+        module.parent.mkdir(parents=True)
+        module.write_bytes(b"// checked\n")
+        run(self.tmp, "add", "src")
+        run(self.tmp, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "fixture")
+        sha = platform_tools.gitdiff.rev(self.tmp, "HEAD")
+        cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
+        listing = self.tmp / "load.txt"
+        conn = {"listFile": str(listing)}
+        index_tree = platform_tools.checkout.index_tree
+
+        for change in (None, "module", "list"):
+            module.write_bytes(b"// checked\n")
+            listing.write_text("Module.bsl", encoding="utf-8")
+
+            def gate(repo, cfg, run_dir, opts, *, change=change, **kwargs):
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / "otk.json").write_text(json.dumps({"headSha": sha}), encoding="utf-8")
+                if change == "module":
+                    module.write_bytes(b"// edited\n")
+                return {"code": 0, "infra": [], "findings": []}
+
+            def current_tree(repo, selected, *, change=change):
+                tree = index_tree(repo, selected)
+                if change == "list":
+                    listing.write_text("Other.bsl", encoding="utf-8")
+                return tree
+
+            with (self.subTest(change=change),
+                  patch.object(platform_tools.pipeline, "gate_run", side_effect=gate),
+                  patch.object(platform_tools.checkout, "index_tree", side_effect=current_tree)):
+                code = platform_tools.cf_pre(self.tmp, cfg, conn, open_summary=False)
+                self.assertEqual(code, 2 if change else 0)
 
     def test_no_connection(self):
         c = platform_tools.parse_args("", self.tmp)

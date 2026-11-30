@@ -532,6 +532,7 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
     not_checked_ = [{**i, "reasonCode": i.get("reasonCode") or reasons.classify(i.get("reason"))}
                     for i in static_.get("notChecked", []) + run_.get("notChecked", []) + not_checked(plan, run)]
     not_checked_.extend(verification.bslls_gaps(plan, static_))
+    not_checked_.extend(verification.bsla_gaps(plan, static_))
     uncovered_ = uncovered(plan, run)
     missing = [] if bad else missing_required(plan, closes, uncovered_, not_checked_, run_)
     code, text = verdict(plan, findings, static, run, infra, designer, missing)

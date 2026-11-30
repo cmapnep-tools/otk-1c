@@ -175,7 +175,7 @@ def _tree_entries(cmd, sha, paths, *, recursive=True):
     options = ["-r", "-t", "-z"] if recursive else ["-z"]
     listing = subprocess.run(
         [*cmd, "--literal-pathspecs", "ls-tree", *options, sha, "--", *paths],
-        capture_output=True, stdin=subprocess.DEVNULL,
+        capture_output=True, stdin=subprocess.DEVNULL, env=gitdiff.repo_env(),
     )
     if listing.returncode:
         stderr = listing.stderr.decode("utf-8", "replace").strip()
@@ -258,7 +258,7 @@ def _extract_blobs(repo, sha, src, extra, target):
         requests.writelines(oid + b"\n" for _, _, kind, oid in entries if kind == b"blob")
         requests.seek(0)
         with subprocess.Popen([*cmd, "cat-file", "--batch"], stdin=requests,
-                              stdout=subprocess.PIPE, stderr=errors) as proc:
+                              stdout=subprocess.PIPE, stderr=errors, env=gitdiff.repo_env()) as proc:
             try:
                 for name, mode, kind, oid in entries:
                     link = _write_entry(proc.stdout, target, name, mode, kind, oid)
@@ -377,7 +377,7 @@ def _git_object_for_path(root, objects, folded_objects, path):
 
 def _read_git_link(cmd, oid: bytes, name: Path | str) -> str:
     result = subprocess.run([*cmd, "cat-file", "blob", oid.decode("ascii")],
-                            capture_output=True, stdin=subprocess.DEVNULL)
+                            capture_output=True, stdin=subprocess.DEVNULL, env=gitdiff.repo_env())
     if result.returncode:
         raise gitdiff.GitError(f"не удалось прочитать Git blob ссылки: {name}")
     return os.fsdecode(result.stdout)

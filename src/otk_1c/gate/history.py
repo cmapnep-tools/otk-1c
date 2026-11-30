@@ -19,7 +19,7 @@ ENTRY = re.compile(r"([0-9]{19})-([0-9a-f]{32})")
 
 def _write(repo, *args, data=b""):
     result = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args],
-                            input=data, capture_output=True)
+                            input=data, capture_output=True, env=gitdiff.repo_env())
     if result.returncode:
         raise gitdiff.GitError(result.stderr.decode("utf-8", "replace"))
     return result.stdout.decode("ascii").strip()
