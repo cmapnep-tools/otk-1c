@@ -105,6 +105,21 @@ class MirrorTest(unittest.TestCase):
 
 
 class SarifTest(unittest.TestCase):
+    def test_unresolved_uri_fails_instead_of_losing_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "r.sarif"
+            for uri in (MOD, "../cf/" + MOD, "", "https://example.test/module.bsl"):
+                with self.subTest(uri=uri):
+                    report.write_text(json.dumps({"runs": [{"results": [{"ruleId": "SelfAssign",
+                        "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]}]}]}),
+                        encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "невозможно разрешить URI"):
+                        bsl_analyzer.parse_sarif(report, Path(tmp) / "cf")
+
+    def test_file_uri_preserves_absolute_path(self):
+        self.assertEqual(bsl_analyzer._uri_path("file:///home/source/Module.bsl"), "/home/source/Module.bsl")
+        self.assertEqual(bsl_analyzer._uri_path("file:///D:/source/Module.bsl"), "D:/source/Module.bsl")
+
     def test_parse(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(rmtree_force, tmp)
@@ -134,12 +149,23 @@ class RunTest(unittest.TestCase):
         (self.root / MOD).write_text(self.head, encoding="utf-8-sig")
         (self.root / "Configuration.xml").write_text("<x/>", encoding="utf-8")
 
-    def run_bsla(self, base, status="M"):
+    def run_bsla(self, base, status="M", critical_rules=()):
         with mock.patch.object(bsl_analyzer, "_analyze", side_effect=fake_analyze), \
                 mock.patch.object(bsl_analyzer, "rule_ids", return_value=["SelfAssign", "UnresolvedMethodCall"]):
             return bsl_analyzer.run("bsl-analyzer", self.tmp / "run", self.tmp / "cache", self.root,
                             [{"path": MOD, "status": status, "reason": "changed"}], lambda rel: base,
-                            lambda rel: (self.root / rel).read_text(encoding="utf-8-sig"), {}, self.tmp)
+                            lambda rel: (self.root / rel).read_text(encoding="utf-8-sig"), {}, self.tmp,
+                            critical_rules=critical_rules)
+
+    def test_invalid_diagnostics_returns_configuration_error(self):
+        for content in ('diagnostics = []', '[diagnostics]\nparameters = []'):
+            for critical_rules in ((), {"UnresolvedMethodCall"}):
+                with self.subTest(content=content, critical=critical_rules):
+                    (self.tmp / "bsl-analyzer.toml").write_text(content, encoding="utf-8")
+                    findings, info = self.run_bsla(self.base, critical_rules=critical_rules)
+                    self.assertEqual(findings, [])
+                    self.assertIn("ожидается таблица", info["error"])
+                    self.assertEqual(info["checkedModules"], [])
 
     def test_only_new(self):
         findings, info = self.run_bsla(self.base)
@@ -149,6 +175,166 @@ class RunTest(unittest.TestCase):
         self.assertEqual(info["modules"], 1)
         self.assertEqual((self.root / MOD).read_text(encoding="utf-8-sig"), self.head)   # исходник цел
         self.assertFalse((self.tmp / "run" / "bsla" / "before").exists())
+
+    def test_critical_duplicate(self):
+        findings, info = self.run_bsla(self.base, critical_rules={"UnresolvedMethodCall"})
+        key = "bsla:UnresolvedMethodCall"
+        self.assertTrue(info["criticalChecked"])
+        self.assertEqual([(f["line"], f["criticalOrigins"][key]) for f in findings if f["check"] == key],
+                         [(3, ["existing"]), (5, ["new"])])
+
+    def test_critical_external_baseline_does_not_hide_existing(self):
+        (self.tmp / "bsl-analyzer.toml").write_text(
+            '[diagnostics.baseline]\npath = "external-baseline.json"\n', encoding="utf-8")
+        original = fake_analyze
+
+        def analyze(*args):
+            with open(args[3], "rb") as stream:
+                config = tomllib.load(stream)
+            found, error = original(*args)
+            if "baseline" in config.get("diagnostics", {}):
+                found = {rel: [d for d in items if d["code"] != "UnresolvedMethodCall"]
+                         for rel, items in found.items()}
+            return found, error
+
+        with mock.patch.object(bsl_analyzer, "_analyze", side_effect=analyze) as calls, mock.patch.object(
+                bsl_analyzer, "rule_ids", return_value=["UnresolvedMethodCall", "SelfAssign"]):
+            findings, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp,
+                critical_rules={"UnresolvedMethodCall"})
+        self.assertTrue(info.get("criticalChecked"), info)
+        self.assertEqual(len(findings), 3)
+        self.assertEqual([f["check"] for f in findings if "criticalOrigins" not in f], ["bsla:SelfAssign"])
+        self.assertEqual(calls.call_count, 4)
+        self.assertEqual(len({call.args[4] for call in calls.call_args_list}), 4)
+        self.assertEqual(len({call.args[5] for call in calls.call_args_list}), 4)
+        self.assertEqual([f["criticalOrigins"]["bsla:UnresolvedMethodCall"] for f in findings
+                          if "criticalOrigins" in f], [["existing"], ["new"]])
+
+    def test_no_critical_before_without_critical_after(self):
+        (self.tmp / "bsl-analyzer.toml").write_text(
+            '[diagnostics.baseline]\npath = "external.json"\n', encoding="utf-8")
+        def analyze(*args):
+            if args[5].name.endswith("-critical"):
+                return {}, None
+            return fake_analyze(*args)
+        with mock.patch.object(bsl_analyzer, "_analyze", side_effect=analyze) as calls, mock.patch.object(
+                bsl_analyzer, "rule_ids", return_value=["UnresolvedMethodCall", "SelfAssign"]):
+            findings, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp,
+                critical_rules={"UnresolvedMethodCall"})
+        self.assertTrue(info.get("criticalChecked"), info)
+        self.assertEqual([call.args[5].name for call in calls.call_args_list],
+                         ["out-after", "out-after-critical", "out-before"])
+        self.assertEqual([f["check"] for f in findings], ["bsla:SelfAssign"])
+
+    def test_critical_ignored_authors_with_and_without_baseline(self):
+        native = self.tmp / "bsl-analyzer.toml"
+        key = "bsla:UnresolvedMethodCall"
+        for baseline in (False, True):
+            content = '[analysis]\nignored_authors = ["Ignored Author"]\n'
+            if baseline:
+                content += '[diagnostics.baseline]\npath = "external.json"\n'
+            native.write_text(content, encoding="utf-8")
+
+            def analyze(*args, baseline=baseline):
+                config = tomllib.loads(args[3].read_text(encoding="utf-8"))
+                if args[5].name.endswith("-critical"):
+                    self.assertNotIn("ignored_authors", config.get("analysis", {}))
+                    self.assertNotIn("baseline", config.get("diagnostics", {}))
+                else:
+                    self.assertEqual(config["analysis"]["ignored_authors"], ["Ignored Author"])
+                    self.assertEqual("baseline" in config.get("diagnostics", {}), baseline)
+                found, error = fake_analyze(*args)
+                if config.get("analysis", {}).get("ignored_authors"):
+                    for rel in found:
+                        found[rel] = [d for d in found[rel] if d["code"] != "UnresolvedMethodCall"]
+                return found, error
+
+            for critical in ((), {"UnresolvedMethodCall"}):
+                with self.subTest(baseline=baseline, critical=critical), mock.patch.object(
+                        bsl_analyzer, "_analyze", side_effect=analyze), mock.patch.object(
+                        bsl_analyzer, "rule_ids", return_value=["UnresolvedMethodCall", "SelfAssign"]):
+                    findings, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                        [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp,
+                        critical_rules=critical)
+                    self.assertEqual(info.get("criticalChecked", False), bool(critical), info)
+                    self.assertEqual([f["criticalOrigins"][key] for f in findings if f["check"] == key],
+                                     [["existing"], ["new"]] if critical else [])
+                    self.assertEqual([f["check"] for f in findings if f["check"] != key], ["bsla:SelfAssign"])
+                    self.assertEqual(native.read_text(encoding="utf-8"), content)
+
+    def test_native_baseline_profiles_fail_closed(self):
+        (self.tmp / "bsl-analyzer.toml").write_text(
+            '[diagnostics.baseline]\npath = "external.json"\n', encoding="utf-8")
+        for side in ("after", "before"):
+            def analyze(*args, side=side):
+                if args[5].name == f"out-{side}-critical":
+                    return None, "mandatory profile unavailable"
+                return fake_analyze(*args)
+            with self.subTest(side=side), mock.patch.object(
+                    bsl_analyzer, "_analyze", side_effect=analyze), mock.patch.object(
+                    bsl_analyzer, "rule_ids", return_value=["UnresolvedMethodCall"]):
+                findings, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                    [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp,
+                    critical_rules={"UnresolvedMethodCall"})
+            self.assertEqual(findings, [])
+            self.assertIn("критический профиль", info["error"])
+            self.assertFalse(info.get("criticalChecked"))
+
+    def test_no_extra_profile_without_baseline_and_critical_combination(self):
+        for baseline, critical in ((False, ()), (False, {"UnresolvedMethodCall"}), (True, ())):
+            native = self.tmp / "bsl-analyzer.toml"
+            native.unlink(missing_ok=True)
+            if baseline:
+                native.write_text('[diagnostics.baseline]\npath = "external.json"\n', encoding="utf-8")
+            with self.subTest(baseline=baseline, critical=critical), mock.patch.object(
+                    bsl_analyzer, "_analyze", side_effect=fake_analyze) as calls, mock.patch.object(
+                    bsl_analyzer, "rule_ids", return_value=["UnresolvedMethodCall"]):
+                findings, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                    [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp,
+                    critical_rules=critical)
+            self.assertNotIn("error", info)
+            self.assertEqual(calls.call_count, 2)
+
+    def test_default_policy_preserves_external_baseline(self):
+        config = {"diagnostics": {"baseline": {"path": "external.json"}}}
+        self.assertIsNone(bsl_analyzer.configure_critical(config, [], (), True))
+        self.assertEqual(config["diagnostics"]["baseline"], {"path": "external.json"})
+
+    def test_critical_analyzer_failure(self):
+        for failed_side in ("after", "before"):
+            def analyze(*args, side=failed_side):
+                if args[5].name == "out-" + side:
+                    return None, "analyzer exited with code 9"
+                return fake_analyze(*args)
+            with self.subTest(failed_side=failed_side), mock.patch.object(
+                    bsl_analyzer, "_analyze", side_effect=analyze), mock.patch.object(
+                    bsl_analyzer, "rule_ids", return_value=["SelfAssign"]):
+                found, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                                               [{"path": MOD}], lambda _: self.base, lambda _: self.head, {},
+                                               self.tmp, critical_rules={"SelfAssign"})
+                self.assertEqual(found, [])
+                self.assertIn("code 9", info["error"])
+                self.assertFalse(info.get("criticalChecked"))
+
+    def test_critical_unresolved_sarif_uri_is_not_checked(self):
+        def analyze(cmd, **kwargs):
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.mkdir(parents=True)
+            (out / "bsl-analyzer.sarif").write_text(json.dumps({"runs": [{"results": [
+                {"ruleId": "SelfAssign", "locations": [{"physicalLocation": {
+                    "artifactLocation": {"uri": MOD}}}]}]}]}), encoding="utf-8")
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(bsl_analyzer.subprocess, "run", side_effect=analyze), mock.patch.object(
+                bsl_analyzer, "rule_ids", return_value=["SelfAssign"]):
+            findings, info = bsl_analyzer.run("exe", self.tmp / "run", self.tmp / "cache", self.root,
+                [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp,
+                critical_rules={"SelfAssign"})
+        self.assertEqual(findings, [])
+        self.assertIn("невозможно разрешить URI", info["error"])
+        self.assertFalse(info.get("criticalChecked"))
 
     def test_this_object_local(self):
         """В общем модуле ЭтотОбъект — локальная переменная: ThisObjectAssign не ошибка (как у BSL LS)."""
@@ -264,6 +450,17 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(merged[0]["severity"], "error")
         self.assertEqual(only, {"bslls": 1, "bsl-analyzer": 1})
 
+    def test_merge_critical_origins_from_both_analyzers(self):
+        first = self.f("bslls:SelfAssign")
+        second = self.f("bsla:SelfAssign", severity="error")
+        first["criticalOrigins"] = {"bslls:SelfAssign": ["existing"]}
+        second["criticalOrigins"] = {"bsla:SelfAssign": ["new"]}
+        merged, _ = analyzers.merge({"bslls": [first], "bsl-analyzer": [second]})
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["severity"], "error")
+        self.assertEqual(merged[0]["criticalOrigins"], {**first["criticalOrigins"], **second["criticalOrigins"]})
+        self.assertEqual(list(first["criticalOrigins"]), ["bslls:SelfAssign"])
+
     def test_not_found(self):
         gate = checks.Gate({"checks": {}})
         plan = {"modules": [{"path": MOD, "reason": "changed"}]}
@@ -339,6 +536,9 @@ class ChangedFilesTest(unittest.TestCase):
     def test_listed(self):
         cmd = self.cmd([MOD])
         self.assertEqual(cmd[cmd.index("--changed-files") + 1], MOD)
+
+    def test_whole_tree_when_path_contains_comma(self):
+        self.assertNotIn("--changed-files", self.cmd(["CommonModules/A,B/Ext/Module.bsl"]))
 
     def test_whole_tree_when_too_long(self):
         """Вся конфигурация (УНФ — 15 тыс. модулей) в командную строку Windows не помещается: WinError 206."""

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from ..errors import InfraError
+from ..filelock import try_lock
 
 DEFAULT_TIMEOUT = 900
 _held: dict[str, BinaryIO] = {}         # путь файла блокировки -> открытый файл (держит блокировку)
@@ -28,20 +29,6 @@ def lock_file(ib, connection=None):
         return p.with_name(p.name + ".otk-lock")
     key = hashlib.sha1(connection.replace("/", "\\").lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
     return Path(tempfile.gettempdir()) / "otk-locks" / f"{key}.lock"
-
-
-def _try_lock(f):
-    try:
-        if os.name == "nt":
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:
-        return False
 
 
 def holder(path):
@@ -66,25 +53,28 @@ def acquire(path, timeout=DEFAULT_TIMEOUT, log=_stderr):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     f = open(path, "a+b")                 # noqa: SIM115 — файл открыт, пока держится блокировка
-    deadline = time.monotonic() + max(0, timeout)
-    waited = False
-    while not _try_lock(f):
-        if time.monotonic() >= deadline:
+    try:
+        deadline = time.monotonic() + max(0, timeout)
+        waited = False
+        while not try_lock(f):
+            if time.monotonic() >= deadline:
+                who = holder(path)
+                raise InfraError(f"копия ИБ занята другим прогоном ОТК{f' ({who})' if who else ''} дольше {timeout} с "
+                                 f"(environment.lockTimeout; блокировка — {path})", code="ib-busy")
+            if not waited:
+                who = holder(path)
+                log(f"копию ИБ проверяет другой прогон ОТК{f' ({who})' if who else ''}: жду до {timeout} с")
+                waited = True
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        info = {"pid": os.getpid(), "since": time.strftime("%Y-%m-%d %H:%M:%S"), "command": " ".join(sys.argv[1:3])}
+        f.seek(1)
+        f.truncate()
+        f.write(json.dumps(info, ensure_ascii=False).encode("utf-8"))
+        f.flush()
+        _held[key] = f
+    finally:
+        if key not in _held:
             f.close()
-            who = holder(path)
-            raise InfraError(f"копия ИБ занята другим прогоном ОТК{f' ({who})' if who else ''} дольше {timeout} с "
-                             f"(environment.lockTimeout; блокировка — {path})", code="ib-busy")
-        if not waited:
-            who = holder(path)
-            log(f"копию ИБ проверяет другой прогон ОТК{f' ({who})' if who else ''}: жду до {timeout} с")
-            waited = True
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
-    info = {"pid": os.getpid(), "since": time.strftime("%Y-%m-%d %H:%M:%S"), "command": " ".join(sys.argv[1:3])}
-    f.seek(1)
-    f.truncate()
-    f.write(json.dumps(info, ensure_ascii=False).encode("utf-8"))
-    f.flush()
-    _held[key] = f
 
 
 def release_all():

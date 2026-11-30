@@ -23,7 +23,6 @@ import collections
 import copy
 import datetime
 import json
-import os
 import re
 import subprocess
 import tempfile
@@ -38,6 +37,7 @@ from ..probes.executors import extended_check
 from ..probes.platform import Platform, decode, find_platform, platform_version
 from ..probes.syntax.index import GLOBAL, version_key, version_str
 from ..sources import bsl, gitdiff, index, layout
+from ..tool_version import tool_version
 
 SYN = ("\r\nФункция ОТККонтроль{n}()\r\n\tЕсли Истина Тогда\r\n\t\tВозврат 1;\r\n\tКонецЦикла;\r\n"
        "КонецФункции\r\n")
@@ -53,7 +53,7 @@ class Defect:
 
 def _git_bytes(repo, *args, data=None, env=None):
     r = subprocess.run(["git", "-C", str(repo), *args], input=data, capture_output=True,
-                       env={**os.environ, **(env or {})})
+                       env={**gitdiff.repo_env(), **(env or {})})
     if r.returncode:
         raise gitdiff.GitError(f"git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace')}")
     return r.stdout
@@ -910,16 +910,6 @@ def analyzer_status(static):
         own = info.get(name) or {}
         out[name] = own.get("skipped") or own.get("error") or (info.get("skipped") if not own else None)
     return out
-
-
-def tool_version(exe):
-    """Номер версии из `<exe> --version` или «?»."""
-    try:
-        r = subprocess.run([str(exe), "--version"], capture_output=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
-        return "?"
-    m = re.search(r"\d+(?:\.\d+)+", (r.stdout or r.stderr).decode("utf-8", "replace"))
-    return m.group(0) if m else "?"
 
 
 def run_analyzers(repo, cfg, run_dir, session=True, log=print):

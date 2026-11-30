@@ -26,6 +26,7 @@ CODES = {
     "no-com": "COM-соединение — только Windows с pywin32 (pip install \"otk-1c[com]\"); иначе пробы — через "
               "YAxUnit (--yaxunit)",
     "no-display": "Linux: установите Xvfb (apt install xvfb) или задайте DISPLAY",
+    "critical-rule-unchecked": "проверьте идентификаторы policy.criticalRules, выбор и журнал анализатора",
     "no-analyzer": "установите BSL LS или bsl-analyzer (--bslls, --bsl-analyzer) либо выключите проверку: "
                    "checks.analyzers = off",
     "no-edtcli": "установите 1C:EDT или укажите 1cedtcli: --edtcli, environment.edtcli",

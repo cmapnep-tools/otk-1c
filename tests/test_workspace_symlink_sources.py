@@ -63,7 +63,7 @@ class TestScenarioSymlinks(unittest.TestCase):
                 with self.subTest(path=path, worktree=worktree):
                     run_dir = self.root / f"run-{index}-{worktree}"
                     plan = self._plan(path, run_dir, worktree=worktree)
-                    tree = run_dir / "trees" / plan["headSha"][:workspace.TREE_SHA]
+                    tree = workspace.tree_path(run_dir / "trees", plan["headSha"])
                     self.assertEqual([ext["dir"] for ext in plan["scenarioExtensions"]], [self.source])
                     self.assertEqual([(test["name"], test["matched"]) for test in plan["scenarios"]], [(name, ["М"])])
                     self.assertIn(name, (tree / tests).read_text(encoding="utf-8-sig"))

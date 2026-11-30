@@ -97,6 +97,9 @@ def native_config(repo, env, rules):
         wanted = set(bsl_ls.CRITICAL) | set(SEMANTIC)
         params = {r: r in wanted for r in rules}
         sources["основа"] = "встроенный набор (критические правила и семантика)"
+    problem = validate_diagnostics(data)
+    if problem:
+        raise ValueError(problem)
     if params is not None:
         data.setdefault("diagnostics", {})["parameters"] = params
     if env.get("minPlatform"):
@@ -185,10 +188,11 @@ def _write(path, text):
 
 def _uri_path(uri):
     p = unquote(uri)
-    for pre in ("file:///", "file://", "//?/", "\\\\?\\"):
+    for pre in ("file://", "//?/", "\\\\?\\"):
         if p.startswith(pre):
             p = p[len(pre):]
-    return p.replace("\\", "/")
+    p = p.replace("\\", "/")
+    return p[1:] if re.match(r"^/[A-Za-z]:/", p) else p
 
 
 def parse_sarif(report, root):
@@ -196,10 +200,16 @@ def parse_sarif(report, root):
     base = Path(root).resolve().as_posix().lower().rstrip("/") + "/"
     out = {}
     data = json.loads(Path(report).read_text(encoding="utf-8"))
-    for run in data.get("runs", []):
-        for r in run.get("results", []):
+    if not isinstance(data.get("runs"), list) or not data["runs"]:
+        raise ValueError("SARIF: отсутствует результат прогона")
+    for run in data["runs"]:
+        for r in run["results"]:
             loc = (r.get("locations") or [{}])[0].get("physicalLocation", {})
             path = _uri_path(loc.get("artifactLocation", {}).get("uri", ""))
+            # С -w анализатор может выдавать путь относительно workspace, а не source-dir.
+            # Без подтверждённой базы такого URI нельзя засчитывать обязательную проверку.
+            if not Path(path).is_absolute() and not re.match(r"^[A-Za-z]:/", path):
+                raise ValueError(f"SARIF: невозможно разрешить URI результата: {path!r}")
             if not path.lower().startswith(base):
                 continue
             out.setdefault(path[len(base):], []).append(
@@ -214,8 +224,9 @@ def _analyze(exe, root, rels, cfg_path, cache, out, extension=None, parent=None,
     cmd = [str(exe), "analyze", "-q", "--incremental", "-s", str(root), "-c", str(cfg_path),
            "-w", str(cache), "-r", "sarif", "-o", str(out)]
     changed = ",".join(rels)
-    if len(changed) <= CHANGED_FILES_MAX:   # длиннее — всё дерево: списка из файла анализатор не читает, а
-        cmd += ["--changed-files", changed]   # командная строка Windows — до 32 767 символов (WinError 206)
+    # Запятая в пути ломает список, а длинный список не помещается в командную строку Windows.
+    if len(changed) <= CHANGED_FILES_MAX and all("," not in rel for rel in rels):
+        cmd += ["--changed-files", changed]
     if extension:
         cmd += ["--extension", f"{extension}={root}"] + (["--configuration-root", str(parent)] if parent else [])
     else:
@@ -229,8 +240,12 @@ def _analyze(exe, root, rels, cfg_path, cache, out, extension=None, parent=None,
     if r.returncode or not report.exists():
         text = (r.stdout + r.stderr).decode("utf-8", "replace")
         errors = [ln.strip() for ln in text.splitlines() if ln.startswith("Error") or " ERROR " in ln]
-        return None, "; ".join(errors[:2])[:500] or text[-300:]
-    return parse_sarif(report, root), None
+        reason = f"код завершения {r.returncode}" if r.returncode else "отчёт SARIF не создан"
+        return None, "; ".join(errors[:2])[:500] or text.strip()[-300:] or reason
+    try:
+        return parse_sarif(report, root), None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return None, f"Некорректный отчёт SARIF: {exc}"
 
 
 def protected_modules(root):
@@ -242,31 +257,112 @@ def protected_modules(root):
             if (d / "Ext" / "Module.bin").exists() and not (d / "Ext" / "Module.bsl").exists()}
 
 
+def validate_diagnostics(data):
+    diagnostics = data.get("diagnostics", {})
+    if not isinstance(diagnostics, dict):
+        return "Некорректная настройка diagnostics: ожидается таблица"
+    if not isinstance(diagnostics.get("parameters", {}), dict):
+        return "Некорректная настройка diagnostics.parameters: ожидается таблица"
+    return None
+
+
+def configure_critical(data, rules, required, complete):
+    problem = validate_diagnostics(data)
+    if problem:
+        return problem
+    if not required:
+        return None
+    unknown = set(required) - set(rules)
+    if unknown or not complete:
+        return "Недоступны правила или изменённые модули: " + ", ".join(sorted(unknown))
+    params = data.setdefault("diagnostics", {}).setdefault("parameters", {})
+    for rule in required:
+        if not isinstance(params.get(rule), dict):
+            params[rule] = True
+    return None
+
+
+def _has_profile_findings(after, selected, critical_rules, critical):
+    return any((d["code"] in critical_rules) == critical
+               for rel in selected for d in after.get(rel, []))
+
+
+def _analyze_profiles(exe, tree, selected, cfg_path, critical_cfg, cache, work, side,
+                      extension, parent, timeout, critical_rules, after):
+    ordinary_needed = (side == "after" or critical_cfg is None
+                       or _has_profile_findings(after, selected, critical_rules, False))
+    critical_needed = side == "after" or _has_profile_findings(after, selected, critical_rules, True)
+    found = {}
+    if ordinary_needed:
+        found, error = _analyze(exe, tree, selected, cfg_path, cache / side, work / ("out-" + side),
+                                extension, parent, timeout)
+        if error:
+            return None, error
+    if critical_cfg is None:
+        return found, None
+    critical = {}
+    if critical_needed:
+        critical, error = _analyze(exe, tree, selected, critical_cfg, cache / (side + "-critical"),
+                                   work / ("out-" + side + "-critical"), extension, parent, timeout)
+        if error:
+            return None, f"критический профиль: {error}"
+    merged = {}
+    for rel in found.keys() | critical.keys():
+        merged[rel] = ([d for d in found.get(rel, []) if d["code"] not in critical_rules]
+                       + [d for d in critical.get(rel, []) if d["code"] in critical_rules])
+    return merged, None
+
+
 def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo, lay=layout.DESIGNER,
-        extension=None, parent=None, excluded=None):
+        extension=None, parent=None, excluded=None, critical_rules=()):
     """root — дерево проверяемой редакции (каталог выгрузки), modules — изменённые модули плана, read_base /
     read_head(rel) -> текст. extension — имя расширения (root — его выгрузка), parent — основная конфигурация.
     Возвращает (findings, info)."""
     if lay.format != layout.DESIGNER.format:
         return [], {"skipped": "формат EDT bsl-analyzer не поддерживает (метаданные .mdo не загружаются)"}
     excluded = excluded or (lambda rel: False)
+    requested_paths = {m["path"] for m in modules}
+    requested = len(modules)
     modules = [m for m in modules if not excluded(m["path"]) and (Path(root) / m["path"]).exists()]
+    missing = sorted(requested_paths - {m["path"] for m in modules})
+    coverage = {"checkedModules": [], "missingModules": sorted(requested_paths)}
     if not modules:
-        return [], {"skipped": "нет модулей"}
+        return [], {"skipped": "нет модулей", **coverage}
     work = Path(work_dir) / "bsla"
     remove_mirror(work / "before")
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    data, sources = native_config(repo, env, rule_ids(exe))
+    rules = rule_ids(exe)
+    try:
+        data, sources = native_config(repo, env, rules)
+    except (ValueError, OSError) as exc:
+        return [], {"error": str(exc), **coverage}
+    problem = configure_critical(data, rules, critical_rules, len(modules) == requested)
+    if problem:
+        return [], {"error": problem, **coverage}
     cfg_path = work / "bsl-analyzer.toml"
     cfg_path.write_text(dump_toml(data) + "\n", encoding="utf-8")
+    critical_cfg = None
+    analysis = data.get("analysis", {})
+    filters_authors = isinstance(analysis, dict) and "ignored_authors" in analysis
+    if critical_rules and ("baseline" in data["diagnostics"] or filters_authors):
+        # Базовая линия и список авторов действуют только для обычных замечаний.
+        critical_data = {**data, "diagnostics": dict(data["diagnostics"])}
+        critical_data["diagnostics"].pop("baseline", None)
+        if filters_authors:
+            critical_data["analysis"] = {k: v for k, v in analysis.items() if k != "ignored_authors"}
+        critical_cfg = work / "bsl-analyzer-critical.toml"
+        critical_cfg.write_text(dump_toml(critical_data) + "\n", encoding="utf-8")
     key = hashlib.sha1(str(Path(root).resolve()).lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
     cache = Path(cache_dir) / "bsla" / key
     timeout = int(env.get("bslAnalyzerTimeout") or TIMEOUT)
     rels = [m["path"] for m in modules]
-    after, error = _analyze(exe, root, rels, cfg_path, cache / "after", work / "out-after", extension, parent,
-                            timeout)
-    info = {"modules": len(modules), "config": sources}
+    def analyze(tree, selected, side, after=None):
+        return _analyze_profiles(exe, tree, selected, cfg_path, critical_cfg, cache, work, side,
+                                 extension, parent, timeout, critical_rules, after)
+
+    after, error = analyze(root, rels, "after")
+    info = {"modules": len(modules), "config": sources, **coverage}
     if error:
         info["error"] = error
         return [], info
@@ -286,14 +382,23 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
                     _write(mroot / rel, texts[rel])
             had = [r for r in rels if texts.get(r) is not None]
             if had:
-                before, error = _analyze(exe, mroot, had, cfg_path, cache / "before", work / "out-before",
-                                         extension, parent, timeout)
+                before, error = analyze(mroot, had, "before", after)
                 if error:
                     info["error"] = f"редакция «до»: {error}"
                     return [], info
         finally:
             remove_mirror(mroot)
     hidden = protected_modules(parent or root) | protected_modules(root)
+    findings, dropped = compare_findings(modules, texts, read_head, lay, before, after, hidden, critical_rules)
+    info.update(checkedModules=sorted(rels), missingModules=missing)
+    if critical_rules:
+        info["criticalChecked"] = True
+    if dropped:
+        info["dropped"] = dict(dropped)
+    return findings, info
+
+
+def compare_findings(modules, texts, read_head, lay, before, after, hidden, critical_rules):
     findings, dropped = [], collections.Counter()
     for m in modules:
         rel = m["path"]
@@ -308,9 +413,11 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
         for d in after.get(rel, []):
             k = bsl_ls.diag_key({"code": d["code"], "message": d["message"], "range": {"start": {"line": d["line"]}}},
                                 new)
-            if seen.get(k):
+            existing = bool(seen.get(k))
+            if existing:
                 seen[k] -= 1
-                continue
+                if d["code"] not in critical_rules:
+                    continue
             hit = _NOT_FOUND.search(d["message"]) if d["code"] == "UnresolvedMethodCall" else None
             if hit and hit.group(1).lower() in hidden:
                 dropped["UnresolvedMethodCall (модуль без исходников)"] += 1
@@ -322,6 +429,6 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
             findings.append({"check": f"bsla:{d['code']}",
                              "severity": "error" if d["code"] in bsl_ls.FAIL_CODES else "warning",
                              "module": rel, "line": d["line"] + 1, "message": d["message"]})
-    if dropped:
-        info["dropped"] = dict(dropped)
-    return findings, info
+            if d["code"] in critical_rules:
+                findings[-1]["criticalOrigins"] = {findings[-1]["check"]: ["existing" if existing else "new"]}
+    return findings, dropped

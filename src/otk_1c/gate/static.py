@@ -415,7 +415,13 @@ def check_handler_refs(plan, index, lay=layout.DESIGNER, checked=None):
 PLAN_RULES = (check_handler_refs,)
 
 
-def dependents(repo_source, plan, index, checked=None):
+def _disk_modules(repo_source):
+    root = Path(repo_source() if callable(repo_source) else repo_source)
+    for path in root.rglob("*.bsl"):
+        yield path.relative_to(root).as_posix(), layout.read_text(path)
+
+
+def dependents(repo_source, plan, index, checked=None, *, modules=None):
     """Модули, вызывающие удалённые экспорты или экспорты со сменённой сигнатурой.
     Возвращает ({путь: [строки вызовов]}, находки по удалённым методам)."""
     targets = {}
@@ -440,10 +446,7 @@ def dependents(repo_source, plan, index, checked=None):
     rough = re.compile(rf"(?<![\wА-Яа-яЁё.])({alt})\s*\.\s*({_N})\s*\(", re.I)
     changed = {m["path"] for m in plan["modules"]}
     found, findings = {}, []
-    root = Path(repo_source)
-    for path in root.rglob("*.bsl"):
-        rel = path.relative_to(root).as_posix()
-        raw = layout.read_text(path)
+    for rel, raw in modules() if modules else _disk_modules(repo_source):
         if not rough.search(raw):
             continue
         parsed = bsl.parse(raw)

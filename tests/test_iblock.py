@@ -1,11 +1,13 @@
 """Блокировка копии ИБ между процессами: второй прогон на той же базе ждёт, по тайм-ауту — ib-busy (код 2);
 завершился держатель (и аварийно) — блокировка свободна."""
+import errno
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _fs import rmtree_force
 from otk_1c.errors import InfraError
@@ -47,6 +49,13 @@ class IbLockTest(unittest.TestCase):
     def test_reentrant(self):
         iblock.acquire(self.path, 1)
         iblock.acquire(self.path, 1)     # тот же процесс — не ждёт сам себя
+
+    def test_lock_error_is_distinguished_from_contention(self):
+        method = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        with mock.patch(method, side_effect=OSError(errno.ENOLCK, "lock slots exhausted")):
+            with self.assertRaisesRegex(InfraError, "lock slots exhausted"):
+                iblock.acquire(self.path, 0)
+        iblock.acquire(self.path, 0)
 
     def test_second_run_waits_then_busy(self):
         p = self.holder()

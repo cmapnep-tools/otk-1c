@@ -1,11 +1,15 @@
 """Хуки Platform Tools: соединение из аргументов vrunner и профиля, сводка отката."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from _fs import rmtree_force
+from otk_1c.errors import InfraError
 from otk_1c.integrations import platform_tools
+from test_collect import run
 
 
 class PtArgsTest(unittest.TestCase):
@@ -58,6 +62,30 @@ class PtArgsTest(unittest.TestCase):
         self.assertTrue(platform_tools.parse_args(r"infobase update --target main --ibconnection /FC:\Демо",
                                                   self.tmp)["updatedb"])
 
+    def test_option_text_in_value_is_not_a_top_level_argument(self):
+        for value in ("--list ignored.txt", "--src ignored", "-listFile ignored.txt",
+                      "/LoadConfigFromFiles ignored", "--no-update-db", "--extension-name ignored"):
+            for assignment in (f'--db-pwd "{value}"', f'--db-pwd="{value}"'):
+                with self.subTest(assignment=assignment):
+                    c = platform_tools.parse_args(f'cf load {assignment} src/cf', self.tmp)
+                    self.assertEqual(c["db-pwd"], value)
+                    self.assertTrue(c["updatedb"])
+                    self.assertNotIn("listFile", c)
+                    self.assertNotIn("extension", c)
+                    self.assertEqual(Path(c["loadSource"]), self.tmp / "src/cf")
+
+    def test_explicit_designer_options_and_windows_paths(self):
+        args = (r'cf load --db-pwd "--list ignored.txt" --src "C:\Source Files\cf" '
+                r'--list="C:\Lists\objects.txt"')
+        c = platform_tools.parse_args(args, self.tmp)
+        self.assertEqual(Path(c["loadSource"]), self.tmp / r"C:\Source Files\cf")
+        self.assertEqual(Path(c["listFile"]), self.tmp / r"C:\Lists\objects.txt")
+        c = platform_tools.parse_args(
+            'designer --db-pwd "-listFile ignored.txt" '
+            '--additional "/LoadConfigFromFiles src/cf -listFile actual.txt"', self.tmp)
+        self.assertEqual(Path(c["listFile"]), self.tmp / "actual.txt")
+        self.assertEqual(Path(c["loadSource"]), self.tmp / "src/cf")
+
     def test_configuration_hooks_skip_extension_project(self):
         """Команды основной конфигурации у проекта-расширения не проверяются: его код — в расширении."""
         logs = []
@@ -66,6 +94,90 @@ class PtArgsTest(unittest.TestCase):
         self.assertEqual(platform_tools.cf_post(self.tmp, cfg, {"ibconnection": r"/FC:\Демо"}, logs.append,
                                                 open_summary=False), 0)
         self.assertTrue(all("пропущена" in m for m in logs))
+
+    def test_cf_pre_reports_lock_open_failure(self):
+        cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
+        with patch.object(Path, "open", side_effect=PermissionError("lock unavailable")):
+            with self.assertRaisesRegex(InfraError, "lock unavailable"):
+                platform_tools.cf_pre(self.tmp, cfg, {}, open_summary=False)
+
+    @unittest.skipUnless(os.environ.get("OTK_TEST_GIT") == "1", "requires Git")
+    def test_cf_pre_blocks_failed_static(self):
+        run(self.tmp, "init", "-q")
+        cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
+        for outcome in (InfraError("static unavailable"), {"code": 2, "findings": [], "infra": [{"message": "lost"}]}):
+            with self.subTest(outcome=outcome), patch.object(platform_tools.pipeline, "gate_run") as gate:
+                if isinstance(outcome, Exception):
+                    gate.side_effect = outcome
+                else:
+                    gate.return_value = outcome
+                self.assertEqual(platform_tools.cf_pre(self.tmp, cfg, {}, open_summary=False), 2)
+
+    @unittest.skipUnless(os.environ.get("OTK_TEST_GIT") == "1", "requires Git")
+    def test_selected_new_files_and_list_changed(self):
+        run(self.tmp, "init", "-q")
+        root = self.tmp / "src/cf"
+        for name in ("M.xml", "M/Ext/Module.bsl", "Other.bsl"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        listing = self.tmp / "objects.txt"
+        listing.write_text("M.xml", encoding="utf-8-sig")
+        for args in ('cf load --list objects.txt src/cf',
+                     'designer --additional "/LoadConfigFromFiles src/cf -listFile objects.txt"'):
+            conn = platform_tools.parse_args(args, self.tmp)
+            self.assertEqual(Path(conn["listFile"]), listing)
+        cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
+        def change(repo, cfg, run_dir, opts, **kwargs):
+            self.assertEqual(set(opts.include_new), {"src/cf/M.xml", "src/cf/M/Ext/Module.bsl"})
+            tree = platform_tools.checkout.index_tree(repo, opts.include_new)
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "otk.json").write_text(json.dumps({"headSha": tree}), encoding="utf-8")
+            listing.write_text("Other.bsl", encoding="utf-8")
+            return {"code": 0, "infra": [], "findings": []}
+        logs = []
+        with patch.object(platform_tools.pipeline, "gate_run", side_effect=change):
+            self.assertEqual(platform_tools.cf_pre(self.tmp, cfg, conn, logs.append, open_summary=False,
+                                                   command_id="1c-platform-tools.cf.loadByList"), 2)
+        self.assertIn("Состав входов загрузки изменился", next((self.tmp / "out").rglob("pt-check.md")).read_text(
+            encoding="utf-8"))
+
+    @unittest.skipUnless(os.environ.get("OTK_TEST_GIT") == "1", "requires Git")
+    def test_cf_pre_checks_snapshot_after_static_report(self):
+        run(self.tmp, "init", "-q")
+        module = self.tmp / "src/cf/Module.bsl"
+        module.parent.mkdir(parents=True)
+        module.write_bytes(b"// checked\n")
+        run(self.tmp, "add", "src")
+        run(self.tmp, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "fixture")
+        sha = platform_tools.gitdiff.rev(self.tmp, "HEAD")
+        cfg = {"project": {"source": "src/cf"}, "environment": {"runDir": str(self.tmp / "out")}}
+        listing = self.tmp / "load.txt"
+        conn = {"listFile": str(listing)}
+        index_tree = platform_tools.checkout.index_tree
+
+        for change in (None, "module", "list"):
+            module.write_bytes(b"// checked\n")
+            listing.write_text("Module.bsl", encoding="utf-8")
+
+            def gate(repo, cfg, run_dir, opts, *, change=change, **kwargs):
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / "otk.json").write_text(json.dumps({"headSha": sha}), encoding="utf-8")
+                if change == "module":
+                    module.write_bytes(b"// edited\n")
+                return {"code": 0, "infra": [], "findings": []}
+
+            def current_tree(repo, selected, *, change=change):
+                tree = index_tree(repo, selected)
+                if change == "list":
+                    listing.write_text("Other.bsl", encoding="utf-8")
+                return tree
+
+            with (self.subTest(change=change),
+                  patch.object(platform_tools.pipeline, "gate_run", side_effect=gate),
+                  patch.object(platform_tools.checkout, "index_tree", side_effect=current_tree)):
+                code = platform_tools.cf_pre(self.tmp, cfg, conn, open_summary=False)
+                self.assertEqual(code, 2 if change else 0)
 
     def test_no_connection(self):
         c = platform_tools.parse_args("", self.tmp)

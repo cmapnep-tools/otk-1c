@@ -206,8 +206,8 @@ class IsolatedRunsTest(unittest.TestCase):
         def build_during_edit(source_root, *args):
             write(self.repo, module, BASE_MODULE)
             try:
-                source = (source_root / module).read_text(encoding="utf-8-sig")
-                self.assertEqual(source, HEAD_MODULE)
+                source = index._read(source_root, module)
+                self.assertEqual(source.splitlines(), HEAD_MODULE.splitlines())
                 return build(source_root, *args)
             finally:
                 run(self.repo, "restore", "--", module)

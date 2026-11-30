@@ -137,6 +137,7 @@ otk doctor --json → чинить по reasonCode (или сказать чел
 | `no-yaxunit` | YAxUnit не задан | `--yaxunit`, если путь известен |
 | `no-com` | нет COM (не Windows, нет pywin32) | YAxUnit или `pip install "otk-1c[com]"` |
 | `no-display` | Linux без Xvfb и `DISPLAY` | сказать человеку |
+| `critical-rule-unchecked` | обязательное правило не проверено | проверить выбор анализатора, правило и журнал статики |
 | `no-analyzer` | нет BSL LS и bsl-analyzer | сказать человеку (проверку не выключать) |
 | `no-edtcli` | нет 1cedtcli для исходников EDT | `--edtcli` или сказать человеку |
 | `no-help` | нет справки платформы | `--platform` на полную установку |

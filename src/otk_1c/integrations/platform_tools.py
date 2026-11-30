@@ -30,11 +30,12 @@ from pathlib import Path
 
 from .. import config, model
 from ..errors import InfraError
+from ..filelock import try_lock
 from ..gate import pipeline, report
 from ..probes import designer_check
 from ..probes.executors import com, extended_check
 from ..probes.platform import Platform, com_progid, find_platform, install_roots
-from ..sources import gitdiff, layout, workspace
+from ..sources import checkout, gitdiff, layout, workspace
 from . import history
 
 KEYS = ("ibconnection", "db-user", "db-pwd", "v8version")
@@ -43,29 +44,60 @@ KEYS = ("ibconnection", "db-user", "db-pwd", "v8version")
 def parse_args(args_line, cwd):
     """Соединение из строки аргументов vrunner: ключи --ibconnection/--db-user/... и файл --settings.
     Возвращает {ibconnection, db-user, db-pwd, v8version, updatedb, extension}."""
-    try:
-        tokens = shlex.split(args_line or "", posix=False)
-    except ValueError:
-        tokens = (args_line or "").split()
-    tokens = [t.strip('"') for t in tokens]
-    # vanessa-runner 2: compileext … --updatedb; vanessa-runner 3: cfe load … (обновление БД по умолчанию,
-    # «Только загрузить» — --no-update-db)
-    v3_load = tokens[:2] in (["cfe", "load"], ["cf", "load"])
-    out = {"updatedb": "--updatedb" in tokens or tokens[:2] == ["infobase", "update"]
-           or (v3_load and "--no-update-db" not in tokens)}
-    settings = None
-    for i, tok in enumerate(tokens):
-        key, _, inline = tok.partition("=")
-        value = inline or (tokens[i + 1] if i + 1 < len(tokens) else None)
-        if key == "--settings":
-            settings = value
-        elif key.lstrip("-") in KEYS and key.startswith("--"):
-            out[key.lstrip("-")] = value
-    if "--extension-name" in tokens:
-        i = tokens.index("--extension-name")
-        out["extension"] = tokens[i + 1] if i + 1 < len(tokens) else None
-    elif len(tokens) >= 3 and tokens[0] == "compileext":
-        out["extension"] = tokens[2]
+    def split(line):
+        lexer = shlex.shlex(line or "", posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        lexer.quotes = '"'
+        lexer.escape = ""  # Windows paths retain their backslashes.
+        try:
+            return list(lexer)
+        except ValueError:
+            return (line or "").split()
+
+    def options(tokens, valued):
+        parsed, positional = {}, []
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            key, sep, value = token.partition("=")
+            key = key.lower()
+            if key in valued:
+                if not sep:
+                    i += 1
+                    value = tokens[i] if i < len(tokens) else None
+                parsed[key] = value
+            elif token.startswith("--"):
+                parsed[key] = value if sep else True
+            else:
+                positional.append(token)
+            i += 1
+        return parsed, positional
+
+    tokens = split(args_line)
+    valued = {"--" + key for key in KEYS} | {
+        "--settings", "--extension-name", "--additional", "--list", "--src", "--target"}
+    top, positional = options(tokens, valued)
+    v3_load = positional[:2] in (["cfe", "load"], ["cf", "load"])
+    out = {"updatedb": "--updatedb" in top or positional[:2] == ["infobase", "update"]
+           or (v3_load and "--no-update-db" not in top)}
+    for key in KEYS:
+        if "--" + key in top:
+            out[key] = top["--" + key]
+    settings = top.get("--settings")
+    if "--extension-name" in top:
+        out["extension"] = top["--extension-name"]
+    elif len(positional) >= 3 and positional[0] == "compileext":
+        out["extension"] = positional[2]
+    # Designer options belong only to the explicit nested --additional argument.
+    designer, _ = options(split(top.get("--additional")), {"-listfile", "/loadconfigfromfiles"})
+    if list_path := top.get("--list") or designer.get("-listfile"):
+        out["listFile"] = str(Path(cwd) / list_path)
+    source = top.get("--src") or designer.get("/loadconfigfromfiles")
+    if not source and positional[:2] == ["cf", "load"] and len(positional) >= 3:
+        source = positional[-1]
+    if source:
+        out["loadSource"] = str(Path(cwd) / source)
     if settings:
         path = Path(settings) if Path(settings).is_absolute() else Path(cwd) / settings
         for k, v in read_profile(path).items():
@@ -293,19 +325,93 @@ def _config_project(cfg, action, log):
     return True
 
 
+def _new_inputs(repo, src, contents):
+    """Tracked changes are always checked. Select untracked files from the load scope."""
+    names = gitdiff.git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", src)
+    new = tuple(x for x in names.split("\0") if x)
+    if contents is None:
+        return new
+    root = (repo / src).resolve()
+    paths = set()
+    for line in contents.decode("utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        rel = Path(line.strip())
+        if rel.anchor or ".." in rel.parts or not (root / rel).resolve().is_relative_to(root):
+            raise InfraError("Путь из списка выходит за пределы исходников")
+        paths.add(rel)
+        if rel.suffix.lower() == ".xml":
+            paths.add(rel.with_suffix(""))  # object XML also loads files in its companion directory
+        if not (root / rel).exists():
+            raise InfraError(f"Файл из списка загрузки отсутствует: {rel}")
+
+    if not paths:
+        raise InfraError("Список загрузки пуст")
+
+    def selected(name):
+        rel = Path(name).relative_to(src)
+        return rel in paths or any(parent in paths for parent in rel.parents)
+
+    ignored = gitdiff.git(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", src)
+    if any(selected(x) for x in ignored.split("\0") if x):
+        raise InfraError("Список загрузки включает файлы, исключённые правилами Git")
+    return tuple(x for x in new if selected(x))
+
+
 def cf_pre(repo, cfg, conn, log=print, open_summary=True, command_id=None):
     """До загрузки основной конфигурации или обновления БД: статика изменённых модулей рабочего дерева
     (относительно [hook] base); ненулевой код отменяет команду — не тратим время на загрузку и запуск."""
     if not _config_project(cfg, "cf-pre", log):
         return 0
     d = state_dir(cfg, repo, conn) if conn.get("ibconnection") else workspace.run_dir(cfg, repo) / "pt" / "static"
-    d.mkdir(parents=True, exist_ok=True)
-    findings, notes = run_checks(repo, cfg, conn, d, static=True, designer=False, log=log)
-    log(f"otk pt cf-pre: ошибок {len(findings)}")
-    if not findings:
-        return 0
-    _report(d, title("cf-pre", "", command_id), findings, notes, "команда не выполнялась", log, open_summary)
-    return 1
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        with (d / "cf-pre.lock").open("a+b") as lock:
+            if not try_lock(lock):
+                log("otk pt cf-pre: каталог проверки занят; команда отменена")
+                return 2
+            return _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id)
+    except OSError as exc:
+        raise InfraError(f"Ошибка доступа к каталогу проверки {d}: {exc}") from exc
+
+
+def _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id):
+    base = cfg.get("hook", {}).get("base", "origin/master")
+    src = cfg["project"]["source"]
+    list_file = Path(conn["listFile"]) if conn.get("listFile") else None
+    try:
+        if command_id == "1c-platform-tools.cf.loadByList" and list_file is None:
+            raise InfraError("PlatformTools не передал список загрузки")
+        if conn.get("loadSource") and Path(conn["loadSource"]).resolve() != (repo / src).resolve():
+            raise InfraError("Каталог загрузки PlatformTools отличается от project.source")
+        before = list_file.read_bytes() if list_file else None
+        selected = _new_inputs(repo, src, before)
+        # Runtime contexts belong to cf-post. The IDE may edit files during cf-pre.
+        static_cfg = {**cfg, "environment": {**cfg["environment"], "requiredContexts": []}}
+        opts = pipeline.GateOptions(base, worktree=True, static_only=True, verify_worktree=True, include_new=selected)
+        result = pipeline.gate_run(repo, static_cfg, d / "static", opts, log=lambda _: None)
+        code = result["code"]
+        if code == 0:
+            plan = json.loads((d / "static" / "otk.json").read_text(encoding="utf-8"))
+            sha = plan.get("headSha") if isinstance(plan, dict) else None
+            if not isinstance(sha, str) or not sha:
+                raise InfraError("В отчёте cf-pre нет ревизии проверенного снимка")
+            expected = gitdiff.git(repo, "rev-parse", sha + "^{tree}").strip()
+            if checkout.index_tree(repo, selected) != expected:
+                raise InfraError("Содержимое входов загрузки изменилось во время cf-pre")
+        if (list_file and before != list_file.read_bytes()) or selected != _new_inputs(repo, src, before):
+            raise InfraError("Состав входов загрузки изменился во время cf-pre")
+        findings = [f for f in result["findings"] if f["severity"] == "error"]
+        notes = [item["message"] for item in result["infra"]]
+        if code == 2 and not notes:
+            notes.append(result.get("verdict", "Статическая проверка не подтверждена"))
+    except (InfraError, gitdiff.GitError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        code, findings, notes = 2, [], [str(exc)]
+    log(f"otk pt cf-pre: код {code}, ошибок {len(findings)}")
+    if code:
+        heading = TITLES.get(command_id) or DEFAULT_TITLE["cf-pre"]
+        _report(d, heading, findings, notes, "команда не выполнялась", log, open_summary)
+    return code
 
 
 def cf_post(repo, cfg, conn, log=print, open_summary=True, command_id=None, on_error=False):
@@ -410,7 +516,7 @@ def markdown(heading, findings, notes, outcome):
     lines = [f"# {heading}", "", f"**{outcome}**", "", f"## Ошибки ({len(findings)})"]
     for f in findings:
         where = f"`{f['file']}:{f['line']}`" if f.get("file") else "—"
-        lines.append(f"- {where} — {f['message']} _({f['step']}:{f['code']})_")
+        lines.append(f"- {where} — {f['message']} _({f['step']}:{f.get('rule', f.get('code', '?'))})_")
     if notes:
         lines += ["", "## Примечания"] + [f"- {n}" for n in notes]
     return "\n".join(lines) + "\n"

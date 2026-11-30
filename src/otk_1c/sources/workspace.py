@@ -9,12 +9,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
+from typing import Protocol
 
-from . import gitdiff, layout
+from . import gitdiff, layout, parent_input
+
+
+class Admission(Protocol):
+    key: tuple
+    tree: Path
+    root: Path
+
+    def stable(self) -> bool: ...
+
 
 MAX_PATH = 260                  # предел длины пути Windows без LongPathsEnabled
-TREE_SHA = 12                   # каталог редакции — trees/<начало sha>: длинные пути выгрузки ERP и так у предела
+TREE_SHA = 12                   # короткий ключ из-за ограничения путей Windows
+TREE_LAYOUT = "g3"               # отдельное дерево для извлечения канонических Git blobs
 _warned_inside = set()
 
 if os.name == "nt":
@@ -34,9 +47,10 @@ def run_dir(cfg, repo):
     return base / f"{path.name}-{key}"
 
 
-def new_run(cfg, repo):
+def new_run(cfg, repo, *, parent: Path | None = None):
     """Атомарно выделить короткий каталог gate; незавершённые прогоны тоже сохраняются."""
     root = run_dir(cfg, repo)
+    parent_input.check_output(parent, root)
     root.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="r", dir=root))
     (run / ".otk-run").touch()
@@ -80,7 +94,25 @@ def _warn_inside(base, repo):
           file=sys.stderr)
 
 
+materialization_times: ContextVar[list[float] | None] = ContextVar("materialization_times", default=None)
+
+
+def tree_path(trees_dir, sha):
+    return Path(trees_dir) / f"{TREE_LAYOUT}-{sha[:TREE_SHA]}"
+
+
 def materialize(repo, sha, src, trees_dir):
+    times = materialization_times.get()
+    if times is None:
+        return _materialize(repo, sha, src, trees_dir)
+    started = time.perf_counter()
+    try:
+        return _materialize(repo, sha, src, trees_dir)
+    finally:
+        times.append(time.perf_counter() - started)
+
+
+def _materialize(repo, sha, src, trees_dir):
     """Исходные Git blobs источника src в редакции sha в общем дереве редакции trees/<начало sha>: источник плана и
     расширения сценариев извлекаются в одно дерево, каждый — один раз. Готовность — маркер на пару редакция +
     src рядом с деревом (done_marker) или маркер объемлющего источника: остаток неудачного извлечения не
@@ -92,7 +124,7 @@ def materialize(repo, sha, src, trees_dir):
     rel = PurePosixPath(Path(src).as_posix())
     if Path(src).anchor or rel.is_absolute() or ".." in rel.parts:
         raise gitdiff.GitError(f"источник {src}: нужен относительный путь внутри репозитория")
-    target = Path(trees_dir) / sha[:TREE_SHA]
+    target = tree_path(trees_dir, sha)
     done = done_marker(target, src)
     try:
         ready = _covered(target, rel) and layout.detect(target / src)
@@ -143,7 +175,7 @@ def _tree_entries(cmd, sha, paths, *, recursive=True):
     options = ["-r", "-t", "-z"] if recursive else ["-z"]
     listing = subprocess.run(
         [*cmd, "--literal-pathspecs", "ls-tree", *options, sha, "--", *paths],
-        capture_output=True, stdin=subprocess.DEVNULL,
+        capture_output=True, stdin=subprocess.DEVNULL, env=gitdiff.repo_env(),
     )
     if listing.returncode:
         stderr = listing.stderr.decode("utf-8", "replace").strip()
@@ -158,7 +190,7 @@ def _tree_entries(cmd, sha, paths, *, recursive=True):
 
 def git_tree_path(repo: Path, sha: str, path: str) -> str | None:
     """Находит точный путь каталога по Git-дереву, включая ссылки в пути."""
-    cmd = ["git", "-C", str(repo)]
+    cmd = ["git", "--no-replace-objects", "-C", str(repo)]
     listings: dict[bytes, list[tuple[str, bytes, bytes, bytes]]] = {}
     active: set[tuple[str, ...]] = set()
 
@@ -214,7 +246,7 @@ def git_tree_path(repo: Path, sha: str, path: str) -> str | None:
 
 def _extract_blobs(repo, sha, src, extra, target):
     """Список путей и запросы по OID отделены от потока байтов файлов."""
-    cmd = ["git", "-C", str(repo)]
+    cmd = ["git", "--no-replace-objects", "-C", str(repo)]
     entries = _tree_entries(cmd, sha, [src, *extra] if src != "." else [])
     if src != "." and not any(name == src for name, *_ in entries):
         raise gitdiff.GitError(f"источник {src} отсутствует в Git-редакции {sha}")
@@ -226,7 +258,7 @@ def _extract_blobs(repo, sha, src, extra, target):
         requests.writelines(oid + b"\n" for _, _, kind, oid in entries if kind == b"blob")
         requests.seek(0)
         with subprocess.Popen([*cmd, "cat-file", "--batch"], stdin=requests,
-                              stdout=subprocess.PIPE, stderr=errors) as proc:
+                              stdout=subprocess.PIPE, stderr=errors, env=gitdiff.repo_env()) as proc:
             try:
                 for name, mode, kind, oid in entries:
                     link = _write_entry(proc.stdout, target, name, mode, kind, oid)
@@ -248,7 +280,7 @@ def _reject_windows_path_collisions(entries, root):
     """Отказаться от Git-дерева, которое Windows не может представить без потери файлов."""
     seen = {}
     existing = {}
-    has_existing = any(root.iterdir())
+    has_existing = root is not None and any(root.iterdir())
     for name, *_ in entries:
         parts = PurePosixPath(name).parts
         for end in range(1, len(parts) + 1):
@@ -345,7 +377,7 @@ def _git_object_for_path(root, objects, folded_objects, path):
 
 def _read_git_link(cmd, oid: bytes, name: Path | str) -> str:
     result = subprocess.run([*cmd, "cat-file", "blob", oid.decode("ascii")],
-                            capture_output=True, stdin=subprocess.DEVNULL)
+                            capture_output=True, stdin=subprocess.DEVNULL, env=gitdiff.repo_env())
     if result.returncode:
         raise gitdiff.GitError(f"не удалось прочитать Git blob ссылки: {name}")
     return os.fsdecode(result.stdout)
@@ -421,8 +453,8 @@ def _resolve_link_target(target: Path, root: Path, dest: Path) -> None:
 
 
 def done_marker(target, src):
-    """Маркер готовности источника src в дереве редакции target: <начало sha>-<хеш src>.done рядом с деревом."""
-    identity = f"git-blobs-v2:{Path(src).as_posix()}".encode("utf-8")
+    """Маркер готовности источника src рядом с каталогом редакции."""
+    identity = Path(src).as_posix().encode("utf-8")
     key = hashlib.sha1(identity, usedforsecurity=False).hexdigest()
     return target.with_name(f"{target.name}-{key}.done")
 
@@ -567,8 +599,20 @@ def cleanup_trees(run_dir, log=print):
         log(f"не удалось удалить временные исходники {trees}: {e}")
 
 
+# Run-scoped capability, never accepted from a saved plan.
+verified_checkout: ContextVar["Admission | None"] = ContextVar("verified_checkout", default=None)
+
+
+def uses_checkout(repo, plan, run_dir):
+    admission = verified_checkout.get()
+    return admission is not None and admission.key == (repo, plan.get("headSha"), plan["source"], run_dir)
+
+
 def tree_root(repo, plan, run_dir):
     """Один снимок Git для статики, загрузки и строк отчёта; --dir читает заданную выгрузку."""
+    admission = verified_checkout.get()
+    if admission and uses_checkout(repo, plan, run_dir):
+        return admission.tree
     if plan.get("headDir"):
         return Path(plan["headDir"])
     head_sha = plan.get("headSha")

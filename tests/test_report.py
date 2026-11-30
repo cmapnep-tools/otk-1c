@@ -1,14 +1,18 @@
 """Сводка и вердикт; коммит контрольных дефектов без изменения рабочего дерева."""
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _fs import rmtree_force
 from otk_1c import model, public
 from otk_1c.extras import controls
 from otk_1c.gate import output, report, report_html
 from otk_1c.probes.executors import extended_check
+from otk_1c.sources import gitdiff
+from otk_1c.sources.git_source import GitSource
 
 PLAN = {"base": "a", "head": "b", "source": "src/cf", "modules": [{"path": "CommonModules/М/Ext/Module.bsl"}],
         "queries": [{"id": "q1", "module": "CommonModules/М/Ext/Module.bsl", "line": 5, "complete": False,
@@ -17,6 +21,57 @@ PLAN = {"base": "a", "head": "b", "source": "src/cf", "modules": [{"path": "Comm
 
 
 class TestReport(unittest.TestCase):
+    def test_verification_uses_observed_results(self):
+        static = {"checked": ["a", "a"], "analyzerInfo": {"bslls": {"modules": 1, "checkedModules": ["a"]},
+                  "bsl-analyzer": {"modules": 2, "error": "interrupted"}}, "findings": [],
+                  "apiInfo": {"off": True}}
+        run = {"results": [{"executor": "com", "context": "Server", "kind": "probe", "outcome": "ok"}],
+               "extCheck": {"contexts": ["OrdinaryClient", "WebClient"],
+                            "coverage": [{"module": "a", "contexts": ["OrdinaryClient"]}]}}
+        result = report.public_summary(report.build(PLAN, static, run, {}))
+        proof = result["verification"]
+        self.assertEqual(proof["analyzerModules"], {"bslls": 1})
+        self.assertEqual(proof["staticInputs"], 1)
+        self.assertIsNone(proof["platformApiVersion"])
+        self.assertEqual(proof["extCheckCoverage"], [{"module": "a", "contexts": ["OrdinaryClient"]}])
+        self.assertEqual(proof["executions"][0]["count"], 1)
+        self.assertEqual(result["smoke"]["opened"], 0)
+
+    def test_strict_ci_rejects_partial_success(self):
+        plan = {**PLAN, "queries": []}
+        static = {"checked": [plan["modules"][0]["path"]], "findings": [],
+                  "notChecked": [{"what": "metadata", "reason": "missing dependency"}]}
+        self.assertEqual(report.build(plan, static, None, {})["code"], 0)
+        strict = report.build({**plan, "strictCI": True}, static, None, {})
+        self.assertEqual(strict["code"], 2)
+        self.assertTrue(strict["notChecked"])
+
+    def test_strict_replay_requires_both_steps(self):
+        plan = {**PLAN, "queries": [], "strictCI": True}
+        static = {"checked": [plan["modules"][0]["path"]], "findings": []}
+        strict = report.build(plan, static, None, {})
+        self.assertEqual(strict["code"], 2)
+        self.assertTrue(any(item["what"] == "run" for item in strict["notChecked"]))
+
+    def test_critical_report_replay(self):
+        module = {**PLAN["modules"][0], "reason": "changed"}
+        rule = "bslls:SelfAssign"
+        plan = {**PLAN, "queries": [], "modules": [module], "criticalRules": [rule]}
+        static = {"checked": [module["path"]], "analyzerInfo": {"checkedCriticalRules": [rule]}, "findings": []}
+        self.assertEqual(report.build(plan, static, None, {})["code"], 0)
+        for origin in ("new", "existing"):
+            finding = {"check": rule, "severity": "error", "module": module["path"], "line": 3,
+                       "message": "Self assignment", "criticalOrigins": {rule: [origin]}}
+            static["findings"] = [finding, finding]
+            summary = report.public_summary(report.build(plan, static, None, {}))
+            self.assertEqual(summary["code"], 1)
+            self.assertEqual(summary["findings"][0]["count"], 2)
+            self.assertEqual(summary["findings"][0]["criticalOrigins"], {rule: [origin]})
+        static["analyzerInfo"] = {"bslls": {"error": "analyzer failed"}}
+        summary = report.build(plan, static, None, {})
+        self.assertEqual(summary["code"], 2)
+        self.assertIn("critical-rule-unchecked", [i["reasonCode"] for i in summary["infra"]])
+
     def test_public_summary_allowlist_and_redaction(self):
         summary = {"schema": "otk.summary.v1", "version": "1.0", "code": 1,
                    "findings": [{"severity": "error", "step": "static", "rule": "x", "file": "m.bsl",
@@ -213,6 +268,50 @@ class TestReport(unittest.TestCase):
         self.assertIn(extended_check.UNCOMPARED, report.markdown(s))
         self.assertIn("error platform-api: Метод новее" + extended_check.UNCOMPARED, report.problems(s, "D:/r")[0])
         self.assertIn(extended_check.UNCOMPARED, report.junit(s))
+
+    def test_finding_survives_optional_source_read_error(self):
+        mod = "CommonModules/М/Ext/Module.bsl"
+        static = {"findings": [{"check": "metadata-ref", "severity": "error",
+                                "module": mod, "line": 2, "message": "нет"}]}
+
+        for error_type in (OSError, gitdiff.GitError):
+            with self.subTest(error_type=error_type):
+                def read(path, error_type=error_type):
+                    self.assertEqual(path, mod)
+                    raise error_type("source unavailable")
+
+                summary = report.build(PLAN, static, None, {}, read=read)
+                self.assertEqual(summary["code"], 1)
+                finding, = summary["findings"]
+                self.assertEqual((finding["file"], finding["line"], finding["message"]), (f"src/cf/{mod}", 2, "нет"))
+                self.assertNotIn("text", finding)
+
+    def test_report_survives_optional_git_source_pipe_failure(self):
+        run_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        mod = PLAN["modules"][0]["path"]
+        plan = {**PLAN, "schema": model.PLAN_SCHEMA, "headSha": "a" * 40}
+        static = {"plan": model.plan_id(plan), "findings": [{"check": "metadata-ref", "severity": "error",
+                  "module": mod, "line": 2, "message": "нет"}]}
+        (run_dir / "otk.json").write_text(json.dumps(plan), encoding="utf-8")
+        (run_dir / "static.json").write_text(json.dumps(static), encoding="utf-8")
+        source = GitSource(run_dir, "a" * 40, {mod: b"a" * 40})
+        process = mock.Mock()
+        process.stdin.flush.side_effect = BrokenPipeError
+        process.stdin.close.side_effect = BrokenPipeError
+        source.process = process
+
+        with mock.patch.object(GitSource, "open", return_value=source):
+            summary = report.from_revision(run_dir, plan, run_dir)
+
+        self.assertEqual(summary["code"], 1)
+        finding, = summary["findings"]
+        self.assertEqual(finding["message"], "нет")
+        self.assertNotIn("text", finding)
+        process.stdin.flush.assert_called_once()
+        process.stdin.close.assert_called_once()
+        process.stdout.close.assert_called_once()
+        process.wait.assert_called_once()
+        self.assertIsNone(source.process)
 
     def test_object_method_and_code(self):
         """Объект, метод, место для Конфигуратора и строка кода проверенной редакции."""
@@ -667,6 +766,20 @@ class TestRequiredContexts(unittest.TestCase):
         self.assertEqual((s["code"], s["verdict"]), (2, "не покрыто обязательное: OrdinaryClient"))
         self.assertEqual([i["context"] for i in s["uncovered"]], ["OrdinaryClient"])   # запись остаётся
 
+    def test_strict_mode_requires_bsl_analyzer_coverage(self):
+        missing = "CommonModules/Н/Ext/Module.bsl"
+        plan = {**self.plan(reason="changed"), "strictCI": True}
+        plan["modules"].append({**plan["modules"][0], "path": missing})
+        details = {"modules": 1, "checkedModules": [self.MOD], "missingModules": [missing]}
+        static = {"findings": [], "analyzerInfo": {"format": "xml", "bsl-analyzer": details}}
+        summary = report.build(plan, static, {}, {})
+        self.assertEqual(summary["code"], 2)
+        self.assertEqual([item["file"] for item in summary["notChecked"]], [f"{plan['source']}/{missing}"])
+        self.assertEqual(summary["verification"]["analyzerModules"], {"bsl-analyzer": 1})
+
+        details.update(modules=2, checkedModules=[self.MOD, missing], missingModules=[])
+        self.assertEqual(report.build(plan, static, {}, {})["code"], 0)
+
     def test_closed_by_designer(self):
         plan = {**self.plan(), "requiredContexts": ["OrdinaryClient"]}
         designer = {"ran": True, "modes": ["-ThickClientOrdinaryApplication"], "findings": [], "notes": []}
@@ -915,6 +1028,11 @@ class TestHtml(unittest.TestCase):
     def test_empty_summary(self):
         s = report.build({**PLAN, "queries": []}, {"findings": []}, None, {})
         self.assertEqual(report_html.html(s).count("<p>нет</p>"), 4)
+
+    def test_not_checked_file_without_line(self):
+        s = full_summary()
+        s["notChecked"].append({"what": "Проверка модуля", "reason": "нет ответа анализатора", "file": "src/M.bsl"})
+        self.assertIn("<code>src/M.bsl</code>", report_html.html(s))
 
     def test_write_and_open(self):
         from unittest import mock

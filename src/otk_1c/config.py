@@ -47,9 +47,9 @@ KNOWN: dict[str, set[str] | None] = {
                     "ordinaryApplication",
                     "webClient", "minPlatform", "compatWarnings", "executors", "runDir", "helpDir", "helpAuto",
                     "lockTimeout"},
-    "scenarios": {"path"}, "checks": None, "platformNames": None, "analyzerSeverity": None,
+    "policy": {"criticalRules"}, "scenarios": {"path"}, "checks": None, "platformNames": None, "analyzerSeverity": None,
     "smoke": {"exclude", "timeout", "severity"}, "queries": {"resolvers"}, "scaffold": {"extension", "draft"},
-    "hook": {"base", "mode", "fast", "infraFail"}, "report": {"open"},
+    "history": {"days"}, "hook": {"base", "mode", "fast", "infraFail"}, "report": {"open"},
     "designerCheck": {"modes", "baseline"},
 }
 

@@ -102,6 +102,8 @@ def _split(text):
 
 
 def _read(root, rel):
+    if callable(root):
+        return root(rel)
     p = root / rel
     provenance = _READ_PROVENANCE.get()
     if provenance is None:
@@ -229,7 +231,7 @@ def _object_edt(root, collection, name, lay=layout.EDT):
 
 def build(source_root, lay=None):
     """Индекс по каталогу исходников на диске; формат (Конфигуратор или EDT) определяется по файлу конфигурации."""
-    root = Path(source_root)
+    root = source_root if callable(source_root) else Path(source_root)
     lay = lay or layout.detect(root) or layout.DESIGNER
     cfg = _read(root, lay.config_file) or ""
     index = {"version": INDEX_VERSION, "objects": {}, "commonModules": {}, "globalExports": {},
@@ -333,6 +335,11 @@ def _extracted_fingerprint(root):
                     digest = hashlib.file_digest(stream, "sha256").digest()
                 result.update(b"f" + name + digest)
     return result.hexdigest()
+
+
+def cached_git(source, lay, cache_dir):
+    cache = Path(cache_dir) / f"index-git-{os.name}-{source.oid}-{lay.format}-v{INDEX_VERSION}.json"
+    return _cached(cache, source.read, lay)
 
 
 def cached_revision(source_root, cache_dir):
