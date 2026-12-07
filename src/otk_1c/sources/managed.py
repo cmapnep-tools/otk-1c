@@ -64,7 +64,7 @@ def prepare(repo, plan, run_dir, slot):
     try:
         marker = ready.read_bytes()
         if marker.startswith((source.oid + " ").encode()):
-            stamp = checkout._stamp(root, source, tree)
+            stamp = checkout._stamp(root, source, tree, initial=True)
     except OSError:
         marker = b""
     if not stamp or marker != f"{source.oid} {stamp}".encode():
@@ -88,7 +88,7 @@ def _rebuild(repo, plan, slot, tree, root, ready, source):
     times = workspace.materialization_times.get()
     if times is not None:
         times.append(time.perf_counter() - start)
-    stamp = checkout._stamp(root, source, tree)
+    stamp = checkout._stamp(root, source, tree, initial=True)
     if not stamp or not checkout._raw_matches(root, source):
         raise InfraError("Служебный каталог не совпадает со снимком Git", code="input-changed")
     tmp = None

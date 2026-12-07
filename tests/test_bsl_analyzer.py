@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
@@ -391,6 +392,59 @@ class AdapterTest(unittest.TestCase):
             findings, info = analyzers.run(cfg, ".", ".", plan, ".", None, lay, None, {"objects": {}}, gate)
         return findings, info, gate.take()["notChecked"]
 
+    def test_parallel_keeps_coverage_order_and_failures(self):
+        cfg = {"checks": {"analyzers": "on"}, "project": {},
+               "environment": {"analyzer": "both", "ciParallelAnalyzers": True}}
+        plan = {"source": "src", "strictCI": True, "inputMode": "revision",
+                "modules": [{"path": MOD, "reason": "changed"}]}
+        rendezvous = threading.Barrier(2, timeout=10)
+
+        def ls(*args, **kwargs):
+            rendezvous.wait()
+            return [self.f("bslls:ParseError")], {"modules": 1, "checkedModules": [MOD]}
+
+        def bsla(*args, **kwargs):
+            rendezvous.wait()
+            return [self.f("bsla:ParseError")], {"modules": 1}
+
+        with mock.patch.object(analyzers, "find", side_effect=lambda n, env: n), \
+                mock.patch.object(analyzers, "platform_help", return_value=None), \
+                mock.patch.object(analyzers.result_cache, "run", side_effect=ls), \
+                mock.patch.object(bsl_analyzer, "run", side_effect=bsla) as adapter:
+            def check():
+                gate = checks.Gate(cfg)
+                findings, info = analyzers.run(cfg, ".", ".", plan, ".", None, layout.DESIGNER,
+                                               lambda _: "", {"objects": {}}, gate)
+                return findings, info, gate.take()
+
+            findings, info, _ = check()
+            self.assertTrue(info["parallel"])
+            self.assertEqual(findings[0]["analyzers"], ["bslls", "bsl-analyzer"])
+            self.assertEqual(len(findings), 1)
+            self.assertIn("seconds", info["bslls"])
+            self.assertIn("seconds", info["bsl-analyzer"])
+
+            def failed(*args, **kwargs):
+                rendezvous.wait()
+                return [], {"error": "failed analyzer"}
+
+            adapter.side_effect = failed
+            findings, info, issues = check()
+            self.assertTrue(issues["infra"])
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(info["bsl-analyzer"]["error"], "failed analyzer")
+
+    def test_verified_mirror_preserves_input_file_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            src.mkdir()
+            original = src / "Configuration.xml"
+            original.write_bytes(b"config")
+            with mock.patch.object(bsl_analyzer.workspace, "verified_checkout"):
+                dest = bsl_analyzer.mirror(src, Path(tmp) / "before", set())
+            self.assertFalse(original.samefile(dest / original.name))
+            self.assertEqual(original.read_bytes(), (dest / original.name).read_bytes())
+
     def test_fail_codes_builtin(self):
         codes, note = analyzers.fail_codes()
         self.assertIsNone(note)
@@ -527,6 +581,12 @@ class RealAnalyzerTest(unittest.TestCase):
 
 
 class ChangedFilesTest(unittest.TestCase):
+    def test_worker_limit_preserves_changed_files(self):
+        with mock.patch.dict(os.environ, {"BSL_ANALYZER_WORKERS": "1"}):
+            args = self.cmd(["CommonModules/X/Ext/Module.bsl"])
+        self.assertEqual(args[args.index("--workers") + 1], "1")
+        self.assertIn("--changed-files", args)
+
     def cmd(self, rels):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(bsl_analyzer.subprocess, "run") as run:
             run.return_value = mock.Mock(returncode=1, stdout=b"", stderr=b"Error: test")

@@ -9,7 +9,7 @@ PKG = Path(__file__).resolve().parent.parent / "src" / "otk_1c"
 LAYERS = {
     "otk_1c": 0, "otk_1c.lang": 0, "otk_1c.errors": 0, "otk_1c.paths": 0,
     "otk_1c.sources": 1,
-    "otk_1c.config": 2, "otk_1c.model": 2, "otk_1c.checks": 2,
+    "otk_1c.config": 2, "otk_1c.model": 2, "otk_1c.checks": 2, "otk_1c.profiles": 2,
     "otk_1c.probes": 3,
     "otk_1c.analyzers": 4,
     "otk_1c.gate": 5,

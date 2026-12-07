@@ -1,12 +1,14 @@
 """Сбор изменений: git diff или сравнение каталогов -> план проверки otk.json (спецификация
 change-detection)."""
 import bisect
+import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
-from .. import lang, model
+from .. import lang, local_cache, model
 from ..errors import InfraError
-from ..sources import bsl, dirdiff, gitdiff, layout, module_kinds, queries
+from ..sources import bsl, dirdiff, gitdiff, layout, module_kinds, queries, query_batches
 
 
 def _method_dict(m):
@@ -76,11 +78,12 @@ def _module_entry(info, change, base_text, head_text, available, lexicon_body):
     if body_changed:
         changed_lines.update(head.code_lines)
     found = queries.extract(head, changed_lines)
+    query_batches.resolve(head, found)
     if base and found:
         # тот же текст есть в базовой версии модуля — запрос правкой не менялся (его ошибка была и до неё)
         before = {" ".join(q["text"].split()) for q in queries.extract(base) if q["complete"]}
         for q in found:
-            q["unchanged"] = q["complete"] and " ".join(q["text"].split()) in before
+            q["unchanged"] = q["complete"] and not q.get("batchLines") and " ".join(q["text"].split()) in before
 
     entry = {
         "path": info.path, "status": change.status, "kind": info.kind, "owner": info.owner,
@@ -99,6 +102,30 @@ def _module_entry(info, change, base_text, head_text, available, lexicon_body):
     if info.companions:
         entry["loadWith"] = info.companions
     return entry, found
+
+
+def _cached_collect(directory, repo, header, changes, src, available, ordinary, required, compute):
+    # Diff selection and line boundaries have already been computed with the current Git settings.
+    if directory is None:
+        return compute()
+    errors = (OSError, ValueError, sqlite3.Error)
+    try:
+        trees = gitdiff.git(repo, "rev-parse", header["baseSha"] + "^{tree}", header["headSha"] + "^{tree}").split()
+        delta = [(c.path, c.old_path, c.status, sorted(c.added_lines), sorted(c.deleted_at)) for c in changes]
+        identity = ["collect-v1", local_cache.implementation(), model.header("plan"), str(repo.resolve()),
+                    trees, src, available, ordinary, required, delta]
+        key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        cached = local_cache.access(directory, key, name="collect-v1")
+    except errors:
+        return compute()
+    if cached is not None:
+        return {**cached, **header}
+    plan = compute()
+    try:
+        local_cache.access(directory, key, json.dumps(plan).encode(), name="collect-v1")
+    except errors:
+        pass
+    return plan
 
 
 def collect(repo, base, head, source_dir, contexts_available, ordinary_application=False, parent=None,
@@ -124,9 +151,14 @@ def collect(repo, base, head, source_dir, contexts_available, ordinary_applicati
             ch.old_path = ch.old_path[len(prefix):] if ch.old_path else None
         header = {"base": base, "baseSha": base_sha,
                   "head": head if head is not gitdiff.WORKTREE else "WORKTREE", "headSha": head_sha}
-        return _collect(header, source_dir, changes, everything, lambda rel: blobs.show(base_sha, prefix + rel),
-                        lambda rel: blobs.show(ref, prefix + rel), contexts_available, ordinary_application, parent,
-                        required_contexts)
+        def compute():
+            return _collect(header, source_dir, changes, everything, lambda rel: blobs.show(base_sha, prefix + rel),
+                            lambda rel: blobs.show(ref, prefix + rel), contexts_available, ordinary_application, parent,
+                            required_contexts)
+
+        directory = local_cache.directory(repo) if head_sha and not parent and not everything else None
+        return _cached_collect(directory, repo, header, changes, source_dir, contexts_available, ordinary_application,
+                               required_contexts, compute)
 
 
 def collect_dirs(base_dir, head_dir, contexts_available, ordinary_application=False, parent=None,
@@ -238,7 +270,8 @@ def _collect(header, source_dir, changes, everything, read_base, read_head, cont
         "modules": modules,
         "removedModules": removed_modules,
         "metadata": metadata,
-        "queries": [{k: q[k] for k in ("id", "module", "line", "complete", "assembled", "unchanged", "reason", "text")
+        "queries": [{k: q[k] for k in ("id", "module", "line", "complete", "assembled", "unchanged", "reason",
+                                      "text", "batchLines")
                      if k in ("id", "module", "line", "complete", "text") or q.get(k)} for q in all_queries],
         "scenarios": [],
         "forms": forms,

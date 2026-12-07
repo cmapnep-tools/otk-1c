@@ -3,8 +3,12 @@
 Анализаторы: `bslls` — BSL Language Server (bslls.py, частичная раскладка), `bsl-analyzer` (bsla.py, модель всей
 конфигурации); `both` — оба, одно замечание по (модуль, строка, правило) — одна находка со списком анализаторов.
 """
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from .. import critical
@@ -13,7 +17,7 @@ from ..probes import syntax
 from ..probes.platform import find_bsl_analyzer, find_bslls, find_platform
 from ..sources import revision
 from ..sources.layout import Layout
-from . import bsl_analyzer, bsl_ls
+from . import bsl_analyzer, bsl_ls, result_cache
 
 NAMES = ("bslls", "bsl-analyzer")
 CHOICES = (*NAMES, "both")
@@ -123,6 +127,45 @@ def platform_help(env: dict) -> Path | None:
     return Path(list(found.values())[-1]) if found else None
 
 
+_Result = tuple[str, list[dict], dict, str, set[str]]
+
+
+def _completed(available: dict[str, Any], parallel: bool,
+               analyze: Callable[[str, Any], _Result]) -> Iterator[_Result]:
+    if parallel:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(copy_context().run, analyze, n, exe) for n, exe in available.items()]
+            for job in as_completed(jobs):
+                yield job.result()
+    else:
+        for name, exe in available.items():
+            yield analyze(name, exe)
+
+
+def _publish(gate: Gate, plan: dict, found: list[dict], blocking_rules: set[str]) -> None:
+    for f in found:
+        blocking = f.get("criticalOrigins") or f["check"].split(":", 1)[1] in blocking_rules
+        f["severity"] = "error" if blocking else "warning"
+        # A successful platform query can dismiss a non-critical query parser finding.
+        deferred = (gate.enabled("queries") and not f.get("criticalOrigins")
+                    and f["check"] in ("bslls:QueryParseError", "bsla:QueryParseError"))
+        if not deferred:
+            gate.finding(plan.get("source", "."), f)
+
+
+def _available(exes: dict[str, Any], info: dict, gate: Gate) -> dict[str, Any]:
+    available: dict[str, Any] = {}
+    for name, exe in exes.items():
+        if not exe:
+            info[name] = {"skipped": f"{TITLES[name]} не найден ({WHERE[name]})"}
+            info.setdefault("notes", []).append(info[name]["skipped"])
+            if gate.mode["analyzers"] == "on":
+                gate.lack("analyzers", TITLES[name], code="no-analyzer")
+        else:
+            available[name] = exe
+    return available
+
+
 def run(cfg: dict, repo: str | Path, run_dir: str | Path, plan: dict, tree_root: Path | Callable[[], Path],
         parent: str | None, lay: Layout, read_head: Callable[[str], str | None], ix: dict,
         gate: Gate) -> tuple[list[dict], dict]:
@@ -157,39 +200,56 @@ def run(cfg: dict, repo: str | Path, run_dir: str | Path, plan: dict, tree_root:
     if codes_note:
         info.setdefault("notes", []).append(codes_note)
     read_base = revision.read_base(repo, plan)
-    by_analyzer = {}
-    for name, exe in exes.items():
-        if not exe:
-            info[name] = {"skipped": f"{TITLES[name]} не найден ({WHERE[name]})"}
-            info.setdefault("notes", []).append(info[name]["skipped"])
-            if gate.mode["analyzers"] == "on":
-                gate.lack("analyzers", TITLES[name], code="no-analyzer")
-            continue
+    available = _available(exes, info, gate)
+    parallel = (env.get("ciParallelAnalyzers") is True and plan.get("strictCI") is True
+                and plan.get("inputMode") == "revision" and len(available) == 2)
+    # A GitSource has a single cat-file --batch stream. Do not interleave request/response pairs.
+    lock = Lock()
+
+    def read(rel: str) -> str | None:
+        with lock:
+            return read_head(rel)
+
+    def analyze(name: str, exe: Any) -> _Result:
+        start = time.perf_counter()
         prefix = "bslls:" if name == "bslls" else "bsla:"
         required = {r[len(prefix):] for r in plan.get("criticalRules", []) if r.startswith(prefix)}
         policy_args = {"critical_rules": required} if required else {}
         if name == "bslls":
-            found, info[name] = bsl_ls.run(
-                exe, run_dir, changed, read_base, read_head, timeout=env.get("bsllsTimeout"), config=config,
+            found, detail = result_cache.run(
+                bsl_ls.run, repo, plan, exe, run_dir, changed, read_base, read,
+                timeout=env.get("bsllsTimeout"), config=config,
                 batch_bytes=int(env.get("bsllsBatchMB") or bsl_ls.BATCH_BYTES // 2**20) * 2**20, lay=lay,
                 help_dir=platform_help(env), **policy_args)
             found = bsl_ls.drop_known(found, ix)
-            if not info[name].get("help") and not info[name].get("skipped"):
-                info.setdefault("notes", []).append(
-                    f"BSL LS без справки платформы: правила {bsl_ls.NEEDS_HELP} не работали "
-                    "(копия shcntx_ru.hbk — environment.helpDir)")
         else:
-            root = tree_root() if callable(tree_root) else tree_root
-            found, info[name] = bsl_analyzer.run(
+            with lock:
+                root = tree_root() if callable(tree_root) else tree_root
+            found, detail = bsl_analyzer.run(
                 exe, run_dir, Path(run_dir) / "cache", Path(root) / plan["source"], changed, read_base,
-                read_head, env, repo, lay=lay, extension=cfg["project"].get("extension") or None,
+                read, env, repo, lay=lay, extension=cfg["project"].get("extension") or None,
                 parent=parent, excluded=bsl_ls.excluded_by(config), **policy_args)
+        if parallel:
+            detail = {**detail, "seconds": round(time.perf_counter() - start, 3)}
+        return name, found, detail, prefix, required
+
+    by_analyzer = {}
+    for name, found, detail, prefix, required in _completed(available, parallel, analyze):
+        info[name] = detail
+        if name == "bslls" and not detail.get("help") and not detail.get("skipped"):
+            info.setdefault("notes", []).append(
+                f"BSL LS без справки платформы: правила {bsl_ls.NEEDS_HELP} не работали "
+                "(копия shcntx_ru.hbk — environment.helpDir)")
         if required and info[name].get("criticalChecked"):
             info.setdefault("checkedCriticalRules", []).extend(sorted(prefix + r for r in required))
-        for f in found:
-            blocking = f.get("criticalOrigins") or f["check"].split(":", 1)[1] in codes[name]
-            f["severity"] = "error" if blocking else "warning"
+        _publish(gate, plan, found, codes[name])
+        _announce_incomplete(gate, name, info[name])
         by_analyzer[name] = found
+    # Completion order must not change finding priority or the combined report.
+    by_analyzer = {name: by_analyzer[name] for name in available}
+    if parallel:
+        info["parallel"] = True
+        info.get("checkedCriticalRules", []).sort()
     findings, only = merge(by_analyzer)
     if len(by_analyzer) == 1:
         for f in findings:
@@ -198,6 +258,14 @@ def run(cfg: dict, repo: str | Path, run_dir: str | Path, plan: dict, tree_root:
         info["onlyIn"] = only
     _record_errors(info, by_analyzer, gate)
     return findings, info
+
+
+def _announce_incomplete(gate: Gate, name: str, detail: dict) -> None:
+    if gate.mode["analyzers"] == "on":
+        if detail.get("error"):
+            gate.announce(f"{TITLES[name]}: {detail['error']}")
+        elif name == "bslls" and detail.get("missingModules"):
+            gate.announce(f"BSL LS: нет подтверждения для {detail['missingModules'][0]}")
 
 
 def _record_errors(info: dict[str, Any], by_analyzer: dict[str, list[dict]], gate: Gate) -> None:

@@ -44,6 +44,27 @@ class TestComAvailable(unittest.TestCase):
 
 
 class TestInterceptors(unittest.TestCase):
+    def test_executable_tail_follows_canaries(self):
+        for newline in ("\n", "\r\n"):
+            for contexts in ([], ["OrdinaryClient"]):
+                with self.subTest(newline=newline, contexts=contexts):
+                    source = newline.join(["Перем А;", "Процедура П()", "А = 1;", "КонецПроцедуры",
+                                           "#Если Сервер Тогда", "Инициализация();", "#КонецЕсли"])
+                    canary = extended_check.canary_code({"contexts": contexts})
+                    result, inserted = extended_check.object_interceptors(source, canary)
+                    self.assertTrue(result.startswith(canary))
+                    self.assertNotIn("Перем А", result)
+                    lines = result.splitlines()
+                    for statement, original in (("А = 1;", 3), ("Инициализация();", 6)):
+                        line = lines.index(statement) + 1
+                        self.assertEqual(extended_check.source_line(line, inserted), original)
+
+    def test_body_without_methods(self):
+        canary = extended_check.canary_code({})
+        result, inserted = extended_check.object_interceptors("Пуск();", canary)
+        self.assertEqual(result, canary + "Пуск();")
+        self.assertEqual(extended_check.source_line(len(result.splitlines()), inserted), 1)
+
     def test_transform_and_lines(self):
         text = ("Перем А;\r\nПроцедура П() Экспорт\r\n\tА = 1;\r\nКонецПроцедуры\r\n"
                 "Асинх Функция Ф(Х)\r\nКонецФункции\r\n")

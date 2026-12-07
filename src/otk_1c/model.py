@@ -126,7 +126,8 @@ class Finding(TypedDict):
 
 def plan_id(plan: Plan | dict[str, Any]) -> str:
     """Отпечаток плана: файлы шагов хранят его в `plan` — файл шага от другого плана не учитывается."""
-    text = json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    contract = {k: v for k, v in plan.items() if k != "profileExplanation"}
+    text = json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 

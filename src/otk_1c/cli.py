@@ -25,7 +25,7 @@ from . import __version__, analyzers, checks, config, critical, lang, model
 from .errors import InfraError
 from .extras import availability, console, controls, mcp, scaffold, techlog
 from .gate import collect as collect_mod, doctor, output, pipeline, reasons, report, report_html, runner, verification
-from .integrations import ci as ci_mod, hook, platform_tools as pt_mod
+from .integrations import ci as ci_mod, hook, platform_tools as pt_mod, profile_run
 from .probes import build, designer_check, syntax
 from .probes.platform import Platform, find_platform, ib_path, platform_version
 from .sources import contexts, gitdiff, layout, workspace
@@ -438,6 +438,17 @@ def _report_json(a):
 
 
 def cmd_gate(a):
+    if a.profile_policy:
+        def protected(args):
+            if not args.staged or args.base != "HEAD" or args.static_only or args.fast or args.source or args.set:
+                raise ValueError("--profile-policy для gate требует --base HEAD --staged без переопределения проверок")
+            res = profile_run.execute(args.repo, args.profile_policy, None, "staged", designer=args.designer)
+            return res["code"], res
+        if a.json:
+            return _json_out(a, protected, reasons.gate_error)
+        code, res = protected(a)
+        print(res["verdict"])
+        return code
     if a.json:
         return _json_out(a, _gate_json, reasons.gate_error)
     if a.designer and a.static_only:
@@ -742,8 +753,20 @@ def _platform_help_json(a):
     return 0, reasons.command_result("platform-help", 0, result)
 
 
+def cmd_profile(a):
+    def run(args):
+        from .extras.profile_jobs import WorkerEvents
+        events = WorkerEvents(Path(args.events_dir)) if args.events_dir else None
+        res = profile_run.execute(args.repo, args.profile_policy, args.profile, args.input, base=args.base,
+                                  preview=args.preview, events=events,
+                                  include_new=json.loads(args.include_new_json) if args.include_new_json else None)
+        return res["code"], res
+    return _json_out(a, run, reasons.gate_error)
+
+
 def cmd_mcp(a):
-    mcp.serve(a.idle)
+    mcp.serve(a.idle, repo=Path(a.repo).resolve(), profiles_only=a.profiles_only,
+              run_profiles=profile_run.policy_root(a.repo, a.run_profiles) if a.run_profiles else None)
     return 0
 
 
@@ -833,6 +856,7 @@ def _add_history_prune(sub):
 def _add_gate(sub):
     gt = sub.add_parser("gate", help="вся проверка: collect -> static -> build/run -> сводка; код 0/1/2")
     gt.set_defaults(func=cmd_gate)
+    gt.add_argument("--profile-policy", help="обязательная политика оператора для staged-проверки")
     gt.add_argument("--repo", default=".")
     gb = gt.add_mutually_exclusive_group(required=True)
     gb.add_argument("--base", help="базовая ревизия (например, origin/master)")
@@ -904,6 +928,7 @@ def _add_designer_check(sub):
 def _add_ci(sub):
     ci = sub.add_parser("ci", help="запуск в CI: gate | designer-check + артефакты (docs/ci.md)")
     ci.set_defaults(func=cmd_ci)
+    ci.add_argument("--profile-policy", help="обязательная политика оператора для ci gate")
     ci.add_argument("action", choices=["gate", "designer-check"])
     ci.add_argument("--repo", help="checkout проекта (по умолчанию GITHUB_WORKSPACE/<имя из GITHUB_REPOSITORY>)")
     ci.add_argument("--base", help="(gate) базовая ревизия PR, например origin/master; по умолчанию — целевая "
@@ -981,9 +1006,26 @@ def _add_tj(sub):
     tj.add_argument("--json", action="store_true")
 
 
+def _add_profile_run(sub):
+    p = sub.add_parser("profile-run", help="проверка с обязательной политикой проекта для хука и CI")
+    p.set_defaults(func=cmd_profile)
+    p.add_argument("--repo", default=".")
+    p.add_argument("--profile-policy", required=True, help="доверенный каталог настроек вне checkout")
+    p.add_argument("--input", choices=tuple(profile_run.PHASE), required=True)
+    p.add_argument("--profile")
+    p.add_argument("--preview", action="store_true", help="предварительная проверка выбранного снимка")
+    p.add_argument("--events-dir", help=argparse.SUPPRESS)
+    p.add_argument("--include-new-json", help="список новых файлов для рабочего дерева, JSON")
+    p.add_argument("--base", help="базовая ревизия задания CI")
+
+
 def _add_mcp(sub):
     mc = sub.add_parser("mcp", help="MCP-сервер консоли ИБ (stdio)")
     mc.set_defaults(func=cmd_mcp)
+    mc.add_argument("--repo", default=".", help="корень проекта для каталога профилей (по умолчанию текущий)")
+    mode = mc.add_mutually_exclusive_group()
+    mode.add_argument("--run-profiles", metavar="POLICY_DIR", help="каталог и запуск с политикой оператора")
+    mode.add_argument("--profiles-only", action="store_true", help="предоставлять только каталог профилей ОТК")
     mc.add_argument("--idle", type=int, default=120, help="через сколько секунд простоя отпускать базу")
 
 
@@ -1030,7 +1072,7 @@ def _add_help(sub):
 # подкоманды в порядке справки otk -h
 COMMANDS = (_add_history_prune, _add_collect, _add_static, _add_build, _add_run, _add_report, _add_gate, _add_controls,
             _add_designer_check, _add_ci, _add_pt, _add_hook, _add_scaffold, _add_console, _add_tj, _add_mcp,
-            _add_doctor, _add_availability, _add_platform_help, _add_help)
+            _add_profile_run, _add_doctor, _add_availability, _add_platform_help, _add_help)
 
 
 def build_parser():
@@ -1080,7 +1122,7 @@ def _normalize(a, ap):
             ap.error(f"{a.cmd}: --dir — без git: не сочетается с --base, --worktree, --source")
         if a.cmd == "collect" and not (a.base or a.dir):
             ap.error("collect: нужен --base или --dir")
-    if a.cmd == "ci" and a.action == "gate" and not a.base and not ci_mod.pr_target():
+    if a.cmd == "ci" and a.action == "gate" and not a.base and not a.profile_policy and not ci_mod.pr_target():
         ap.error("ci gate: нужен --base (не запрос на слияние: целевой ветки в переменных CI нет)")
 
 

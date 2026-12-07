@@ -12,7 +12,7 @@
 конфигурацией `.bsl-language-server.json`, дымовой тест форм — `[smoke] exclude`, принятые ошибки проверки всех
 модулей — базовой линией (`otk designer-check --update-baseline`).
 
-Правила: статика — [metadata-ref](#metadata-ref), [common-method](#common-method), [form-name](#form-name),
+Правила: статика — [metadata-ref](#metadata-ref), [query-field](#query-field), [common-method](#common-method), [form-name](#form-name),
 [manager-method](#manager-method), [platform-api](#platform-api), [handler](#handler), [dependent](#dependent),
 [bslls](#bslls), [bsla](#bsla); пробы в копии ИБ (`<вид>/<исход>`) — [probe](#probe), [query](#query), [session](#session),
 [extcheck](#extcheck), [load](#load), [scenario](#scenario), [smoke](#smoke); проверка всех модулей —
@@ -20,6 +20,12 @@
 [uncovered](#uncovered).
 
 ## Статика (без базы)
+
+### query-field
+
+В запросе с однозначно определённым источником не найдено указанное поле. Сверьте имя поля,
+псевдоним источника и состав метаданных. Если источник или путь нельзя разрешить однозначно,
+эта проверка не подтверждает корректность запроса. Полный профиль дополнительно использует платформу.
 
 Изменённые строки сверяются с индексом метаданных всей выгрузки (у расширения — и основной конфигурации,
 `parent`). Отключение — `[checks] metadata = "off"` (все, кроме `platform-api` и `analyzers`).

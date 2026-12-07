@@ -456,6 +456,18 @@ class TestBslLs(unittest.TestCase):
                     self.assertEqual([f["criticalOrigins"]["bslls:SelfAssign"] for f in findings],
                                      [["existing"], ["new"]])
 
+    def test_analysis_uses_ephemeral_http_port(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bsl_ls.subprocess, "run") as run:
+            work = Path(tmp)
+            run.return_value.returncode = 1
+            run.return_value.stdout = run.return_value.stderr = b""
+            with patch.dict(os.environ, {"SERVER_PORT": "8025"}):
+                bsl_ls._analyze("bslls", work / "config.json", work, 5)
+                self.assertEqual(run.call_args.kwargs["env"]["SERVER_PORT"], "0")
+                self.assertEqual(os.environ["SERVER_PORT"], "8025")
+
     def test_only_new_diagnostics(self):
         tmp = Path(tempfile.mkdtemp(prefix="otk-bslls-"))
         try:

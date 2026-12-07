@@ -14,6 +14,7 @@ from ..public import public_data, public_summary, public_text
 
 # код: что сделать (remediation)
 CODES = {
+    "cancelled": "запустите новую проверку, когда она потребуется",
     "ib-busy": "закройте Конфигуратор и сеансы 1С:Предприятия с этой базой и повторите gate",
     "ib-auth": "задайте пользователя ИБ (--user, environment.user) и пароль (переменная OTK_PASSWORD)",
     "ib-invalid": "укажите каталог файловой ИБ (с 1Cv8.1CD) или пустой каталог — ОТК создаст копию сам",

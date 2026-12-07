@@ -44,6 +44,7 @@
       "type": "array",
       "items": {"type": "object", "required": ["id", "module", "line", "complete", "text"],
                 "properties": {"complete": {"type": "boolean", "description": "false — текст не восстановлен (<?>), не разбирается"},
+                               "batchLines": {"type": "array", "description": "Начала шагов пакета [строка пакета, строка модуля]", "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1}}},
                                "assembled": {"type": "boolean", "description": "текст восстановлен подстановкой переменных частей и заглушек; ошибка разбора — предупреждение"},
                                "unchanged": {"type": "boolean", "description": "тот же текст есть в базовой версии модуля; если метаданные не менялись, ошибка разбора — предупреждение"},
                                "reason": {"type": "string", "description": "почему текст не восстановлен"},

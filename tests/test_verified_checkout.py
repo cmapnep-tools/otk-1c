@@ -1,9 +1,11 @@
 """Checkout admission and operation identity through the gate entry point."""
+import hashlib
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from otk_1c import config
@@ -17,6 +19,22 @@ class TestGitEnvironment(unittest.TestCase):
         env = {"git_dir": "other", "GIT_WORK_TREE": "other-tree", "Git_Common_Dir": "common",
                "GIT_OBJECT_DIRECTORY": "objects", "GIT_INDEX_FILE": "selected-index", "PATH": "bin"}
         self.assertEqual(gitdiff.repo_env(env), {"GIT_INDEX_FILE": "selected-index", "PATH": "bin"})
+
+class TestBlobComparison(unittest.TestCase):
+    def test_each_shard_rejects_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oid = hashlib.sha1(b"blob 1\0x", usedforsecurity=False).hexdigest().encode()
+            files = {str(i): oid for i in range(512)}
+            for name in files:
+                (root / name).write_bytes(b"x")
+            source = SimpleNamespace(files=files)
+            self.assertTrue(checkout._raw_matches(root, source))
+            for i in range(508, 512):
+                path = root / str(i)
+                path.write_bytes(b"y")
+                self.assertFalse(checkout._raw_matches(root, source))
+                path.write_bytes(b"x")
 
 
 class TestCheckout(unittest.TestCase):
@@ -279,6 +297,25 @@ class TestCheckout(unittest.TestCase):
                 finally:
                     run(self.repo, "update-index", "--no-" + flag, path)
                     run(self.repo, "restore", "--", path)
+
+    def test_cf_pre_emits_first_blocker_before_analyzer(self):
+        from otk_1c.integrations import platform_tools
+
+        self.cfg["hook"] = {"base": "HEAD"}
+        write(self.src, self.module, BASE_MODULE + "\nФункция Ошибка() Экспорт\n"
+              "Возврат Справочники.ОТКНесуществующийОбъект;\nКонецФункции\n")
+        events = []
+
+        def analyze(*args):
+            blockers = [line for line in events if line.startswith("OTK_BLOCKER ")]
+            self.assertEqual(len(blockers), 1)
+            self.assertIn("metadata-ref", json.loads(blockers[0].removeprefix("OTK_BLOCKER ")))
+            self.assertIn(self.module, json.loads(blockers[0].removeprefix("OTK_BLOCKER ")))
+            return [], {}
+
+        with patch.object(pipeline.analyzers, "run", side_effect=analyze):
+            code = platform_tools.cf_pre(self.repo, self.cfg, {}, events.append, False)
+        self.assertEqual(code, 1)
 
     def test_parent_is_part_of_verified_input(self):
         import shutil

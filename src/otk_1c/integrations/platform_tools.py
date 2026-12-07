@@ -325,7 +325,7 @@ def _config_project(cfg, action, log):
     return True
 
 
-def _new_inputs(repo, src, contents):
+def select_new_inputs(repo, src, contents):
     """Tracked changes are always checked. Select untracked files from the load scope."""
     names = gitdiff.git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", src)
     new = tuple(x for x in names.split("\0") if x)
@@ -385,10 +385,12 @@ def _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id):
         if conn.get("loadSource") and Path(conn["loadSource"]).resolve() != (repo / src).resolve():
             raise InfraError("Каталог загрузки PlatformTools отличается от project.source")
         before = list_file.read_bytes() if list_file else None
-        selected = _new_inputs(repo, src, before)
+        selected = select_new_inputs(repo, src, before)
         # Runtime contexts belong to cf-post. The IDE may edit files during cf-pre.
         static_cfg = {**cfg, "environment": {**cfg["environment"], "requiredContexts": []}}
-        opts = pipeline.GateOptions(base, worktree=True, static_only=True, verify_worktree=True, include_new=selected)
+        opts = pipeline.GateOptions(base, worktree=True, static_only=True, verify_worktree=True,
+                                    include_new=selected, all_new_selected=list_file is None,
+                                    on_blocker=lambda msg: log("OTK_BLOCKER " + json.dumps(msg)))
         result = pipeline.gate_run(repo, static_cfg, d / "static", opts, log=lambda _: None)
         code = result["code"]
         if code == 0:
@@ -399,7 +401,7 @@ def _cf_pre_decision(repo, cfg, conn, d, log, open_summary, command_id):
             expected = gitdiff.git(repo, "rev-parse", sha + "^{tree}").strip()
             if checkout.index_tree(repo, selected) != expected:
                 raise InfraError("Содержимое входов загрузки изменилось во время cf-pre")
-        if (list_file and before != list_file.read_bytes()) or selected != _new_inputs(repo, src, before):
+        if (list_file and before != list_file.read_bytes()) or selected != select_new_inputs(repo, src, before):
             raise InfraError("Состав входов загрузки изменился во время cf-pre")
         findings = [f for f in result["findings"] if f["severity"] == "error"]
         notes = [item["message"] for item in result["infra"]]

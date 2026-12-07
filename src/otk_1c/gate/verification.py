@@ -26,6 +26,16 @@ def evidence(static, run):
                              for item in (run.get("extCheck") or {}).get("coverage", [])],
     }
 
+def bslls_result(static):
+    detail = static.get("analyzerInfo", {}).get("bslls", {})
+    cache = detail.get("cache")
+    return {
+        "bsllsCache": cache if cache in ("hit", "miss") else (
+            "unreported" if detail and not detail.get("skipped") else "not-run"),
+        "bsllsModules": {key: detail.get(key, []) for key in ("checkedModules", "missingModules")},
+    }
+
+
 def bslls_gaps(plan, static):
     info = static.get("analyzerInfo", {})
     detail = info.get("bslls", {})

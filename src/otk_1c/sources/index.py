@@ -12,6 +12,7 @@ import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -32,7 +33,7 @@ COLLECTIONS = {
 }
 _FIELD_TAGS = {"Attribute", "Dimension", "Resource", "AddressingAttribute", "AccountingFlag",
                "ExtDimensionAccountingFlag"}
-INDEX_VERSION = 5
+INDEX_VERSION = 6
 # Context-local provenance keeps concurrent builders independent.
 _READ_PROVENANCE = ContextVar("index_read_provenance", default=None)
 
@@ -126,6 +127,8 @@ def _object(root, collection, name, lay=layout.DESIGNER):
         except (ET.ParseError, IndexError):
             obj = None
         if obj is not None:
+            entry["querySchema"] = (COLLECTIONS.get(_local(obj.tag)) == collection
+                                    and obj.findtext("{*}Properties/{*}Name", "").lower() == name.lower())
             props = obj.find("{*}Properties")
             if props is not None:
                 for key in ("Handler", "MethodName", "Global", "Server", "ServerCall",
@@ -203,6 +206,8 @@ def _object_edt(root, collection, name, lay=layout.EDT):
             obj = ET.fromstring(text)
         except ET.ParseError:
             obj = None
+    entry["querySchema"] = (obj is not None and COLLECTIONS.get(_local(obj.tag)) == collection
+                            and (_name(obj) or "").lower() == name.lower())
     for ch in (list(obj) if obj is not None else []):
         tag = _local(ch.tag)
         if tag in _EDT_PROPS:
@@ -229,6 +234,65 @@ def _object_edt(root, collection, name, lay=layout.EDT):
     return entry
 
 
+def _common_module(root, lay, name):
+    text = _read(root, lay.object_file("CommonModules", name)) or ""
+    body = _read(root, lay.module_path(layout.Addr("CommonModules", name, "Module")))
+    if lay.protected(body):
+        body = None
+    return {"name": name, "flags": lay.module_flags(text), "exports": exports(body or ""), "source": body is not None}
+
+
+class _Catalog(Mapping):
+    """Enumerate names from Configuration.xml; read details only when a rule resolves a name."""
+    def __init__(self, names, load):
+        self.names = names
+        self.load = load
+        self.loaded = {}
+
+    def __len__(self):
+        return len(self.names)
+
+    def __contains__(self, key):
+        return key in self.names
+
+    def __iter__(self):
+        return iter(self.names)
+
+    def __getitem__(self, key):
+        if key not in self.loaded:
+            self.loaded[key] = self.load(self.names[key])
+        return self.loaded[key]
+
+
+def module_index(read, lay, configuration):
+    """Request-local metadata for the module rules. No global exports or plan-wide handlers are needed."""
+    names = {}
+    common_fields = []
+    for tag, name in lay.config_children(configuration):
+        if tag == "CommonAttribute":
+            common_fields.append(name.lower())
+        collection = COLLECTIONS.get(tag)
+        if collection:
+            names.setdefault(collection, {})[name.lower()] = name
+
+    def load(collection, name):
+        if read(lay.object_file(collection, name)) is None:
+            raise ValueError(f"Нет описания объекта {collection}/{name}")
+        if collection == "CommonModules":
+            module = _common_module(read, lay, name)
+            if not module["source"]:
+                raise ValueError(f"Нет текста общего модуля {name}")
+            return module
+        entry = (_object_edt if lay.format == layout.EDT.format else _object)(read, collection, name, lay)
+        return {"name": name, **entry}
+
+    def catalog(collection):
+        return _Catalog(names.get(collection, {}), lambda name: load(collection, name))
+
+    objects = {c: catalog(c) for c in names if c not in ("CommonModules", "EventSubscriptions", "ScheduledJobs")}
+    return {"commonModules": catalog("CommonModules"), "objects": objects, "queryCommonFields": common_fields}
+
+
 def build(source_root, lay=None):
     """Индекс по каталогу исходников на диске; формат (Конфигуратор или EDT) определяется по файлу конфигурации."""
     root = source_root if callable(source_root) else Path(source_root)
@@ -236,21 +300,18 @@ def build(source_root, lay=None):
     cfg = _read(root, lay.config_file) or ""
     index = {"version": INDEX_VERSION, "objects": {}, "commonModules": {}, "globalExports": {},
              "globalVars": global_vars(root, lay), "handlers": []}
+    index["queryCommonFields"] = []
     for tag, name in lay.config_children(cfg):
+        if tag == "CommonAttribute":
+            index["queryCommonFields"].append(name.lower())
         collection = COLLECTIONS.get(tag)
         if not collection:
             continue
         if collection == "CommonModules":
-            text = _read(root, lay.object_file(collection, name)) or ""
-            flags = lay.module_flags(text)
-            body = _read(root, lay.module_path(layout.Addr(collection, name, "Module")))
-            if lay.protected(body):
-                body = None             # защищённый модуль EDT: исходного текста нет (в выгрузке — Module.bin)
-            exp = exports(body or "")
-            index["commonModules"][name.lower()] = {"name": name, "flags": flags, "exports": exp,
-                                                    "source": body is not None}
-            if flags["Global"]:
-                index["globalExports"].update(exp)
+            module = _common_module(root, lay, name)
+            index["commonModules"][name.lower()] = module
+            if module["flags"]["Global"]:
+                index["globalExports"].update(module["exports"])
             continue
         entry = (_object_edt if lay.format == layout.EDT.format else _object)(root, collection, name, lay)
         props = entry.pop("props", {})
@@ -266,11 +327,13 @@ def build(source_root, lay=None):
 def merge(child, parent):
     """Индекс расширения поверх индекса основной конфигурации."""
     out = json.loads(json.dumps(parent))
+    out["queryCommonFields"] = sorted(set(out.get("queryCommonFields", [])) | set(child.get("queryCommonFields", [])))
     for coll, objs in child["objects"].items():
         target = out["objects"].setdefault(coll, {})
         for key, obj in objs.items():
             if key in target:
                 base = target[key]
+                base["querySchema"] = bool(base.get("querySchema") and obj.get("querySchema"))
                 for field in ("fields", "forms", "commands", "templates", "values", "predefined"):
                     base[field] = sorted(set(base[field]) | set(obj[field]))
                 for ts, attrs in obj["tabular"].items():

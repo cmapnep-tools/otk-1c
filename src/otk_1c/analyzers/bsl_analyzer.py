@@ -27,8 +27,8 @@ import tomllib
 from pathlib import Path
 from urllib.parse import unquote
 
-from ..sources import layout
-from . import bsl_ls
+from ..sources import layout, workspace
+from . import bsl_ls, bsla_cache
 
 # Семантика по модели конфигурации — то, чего нет у BSL LS по частичной раскладке. Пока сверка на контрольных
 # дефектах не показала, какие из них не дают ложных, — warn (FAIL_CODES — общие с BSL LS)
@@ -120,6 +120,10 @@ def _link_dir(src, dest):
 
 
 def _link_file(src, dest):
+    # Creating and removing a hardlink changes the verified input's change time.
+    if workspace.verified_checkout.get() is not None:
+        shutil.copyfile(src, dest)
+        return
     try:
         os.link(src, dest)
     except OSError:
@@ -223,6 +227,11 @@ def _analyze(exe, root, rels, cfg_path, cache, out, extension=None, parent=None,
     shutil.rmtree(out, ignore_errors=True)
     cmd = [str(exe), "analyze", "-q", "--incremental", "-s", str(root), "-c", str(cfg_path),
            "-w", str(cache), "-r", "sarif", "-o", str(out)]
+    workers = os.environ.get("BSL_ANALYZER_WORKERS")
+    if workers:
+        if not re.fullmatch(r"[1-9][0-9]*", workers):
+            return None, "BSL_ANALYZER_WORKERS: ожидается положительное целое число"
+        cmd += ["--workers", workers]
     changed = ",".join(rels)
     # Запятая в пути ломает список, а длинный список не помещается в командную строку Windows.
     if len(changed) <= CHANGED_FILES_MAX and all("," not in rel for rel in rels):
@@ -313,6 +322,21 @@ def _analyze_profiles(exe, tree, selected, cfg_path, critical_cfg, cache, work, 
     return merged, None
 
 
+def _critical_profile(data, work, critical_rules):
+    critical_cfg = None
+    analysis = data.get("analysis", {})
+    filters_authors = isinstance(analysis, dict) and "ignored_authors" in analysis
+    if critical_rules and ("baseline" in data["diagnostics"] or filters_authors):
+        # Базовая линия и список авторов действуют только для обычных замечаний.
+        critical_data = {**data, "diagnostics": dict(data["diagnostics"])}
+        critical_data["diagnostics"].pop("baseline", None)
+        if filters_authors:
+            critical_data["analysis"] = {k: v for k, v in analysis.items() if k != "ignored_authors"}
+        critical_cfg = work / "bsl-analyzer-critical.toml"
+        critical_cfg.write_text(dump_toml(critical_data) + "\n", encoding="utf-8")
+    return critical_cfg
+
+
 def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo, lay=layout.DESIGNER,
         extension=None, parent=None, excluded=None, critical_rules=()):
     """root — дерево проверяемой редакции (каталог выгрузки), modules — изменённые модули плана, read_base /
@@ -342,27 +366,25 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
         return [], {"error": problem, **coverage}
     cfg_path = work / "bsl-analyzer.toml"
     cfg_path.write_text(dump_toml(data) + "\n", encoding="utf-8")
-    critical_cfg = None
-    analysis = data.get("analysis", {})
-    filters_authors = isinstance(analysis, dict) and "ignored_authors" in analysis
-    if critical_rules and ("baseline" in data["diagnostics"] or filters_authors):
-        # Базовая линия и список авторов действуют только для обычных замечаний.
-        critical_data = {**data, "diagnostics": dict(data["diagnostics"])}
-        critical_data["diagnostics"].pop("baseline", None)
-        if filters_authors:
-            critical_data["analysis"] = {k: v for k, v in analysis.items() if k != "ignored_authors"}
-        critical_cfg = work / "bsl-analyzer-critical.toml"
-        critical_cfg.write_text(dump_toml(critical_data) + "\n", encoding="utf-8")
+    critical_cfg = _critical_profile(data, work, critical_rules)
     key = hashlib.sha1(str(Path(root).resolve()).lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
     cache = Path(cache_dir) / "bsla" / key
     timeout = int(env.get("bslAnalyzerTimeout") or TIMEOUT)
     rels = [m["path"] for m in modules]
+    info = {"modules": len(modules), "config": sources, **coverage}
+    session = bsla_cache.active.get()
+    if session and (critical_cfg or extension or parent or len(modules) != requested or not rules or session.ready):
+        session = None
+    if session:
+        session.prepare(repo, root, exe, modules, cfg_path, critical_rules, timeout, info)
+
     def analyze(tree, selected, side, after=None):
+        if session and session.hit:
+            return session.replay(side, tree, work / ("out-" + side), parse_sarif)
         return _analyze_profiles(exe, tree, selected, cfg_path, critical_cfg, cache, work, side,
                                  extension, parent, timeout, critical_rules, after)
 
     after, error = analyze(root, rels, "after")
-    info = {"modules": len(modules), "config": sources, **coverage}
     if error:
         info["error"] = error
         return [], info
@@ -391,6 +413,9 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
     hidden = protected_modules(parent or root) | protected_modules(root)
     findings, dropped = compare_findings(modules, texts, read_head, lay, before, after, hidden, critical_rules)
     info.update(checkedModules=sorted(rels), missingModules=missing)
+    if session and session.ready:
+        session.capture(work, root, rels, [r for r in rels if texts.get(r) is not None] if any(
+            after.get(r) for r in rels) else [], info)
     if critical_rules:
         info["criticalChecked"] = True
     if dropped:

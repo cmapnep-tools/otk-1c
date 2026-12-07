@@ -4,6 +4,7 @@
 названием недостающего; auto — «не проверено» с причиной в сводке, JUnit и Problems; off — не выполняется, в
 сводке одна строка «выключено настройкой».
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -92,6 +93,16 @@ class Gate:
         self.not_checked: list[dict[str, Any]] = []
         self.blocked: set[str] = set()
         self._taken = (0, 0)
+        self.on_blocker: Callable[[str], None] | None = None
+
+    def announce(self, message: str) -> None:
+        if self.on_blocker:
+            callback, self.on_blocker = self.on_blocker, None
+            callback(message)
+
+    def finding(self, source: str, item: dict) -> None:
+        if self.on_blocker and item["severity"] == "error":
+            self.announce(f"{source}/{item['module']}:{item['line']} [{item['check']}] {item['message']}")
 
     def enabled(self, name: str) -> bool:
         return self.mode[name] != "off" and name not in self.blocked
@@ -114,6 +125,7 @@ class Gate:
         check = BY_NAME[name]
         if self.mode[name] == "on":
             self.infra.append({"message": f"[checks] {name} = \"on\", но {reason}", "reasonCode": code})
+            self.announce(self.infra[-1]["message"])
         elif not any(i["check"] == name for i in self.not_checked):
             self.not_checked.append({"check": name, "what": f"проверка «{check.title}»", "file": None,
                                      "line": None, "reason": f"{reason} — теряется: {check.loses}",
