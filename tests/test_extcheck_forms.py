@@ -92,6 +92,37 @@ class ExtCheckFormsTest(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
 
+    def test_global_canary_does_not_mask_object(self):
+        mode = "Толстый клиент (обычное приложение)"
+        common = "CommonModules/Первый/Ext/Module.bsl"
+        entries = [{"path": common, "owner": "ОбщийМодуль.Первый", "kind": "Module",
+                    "status": "M", "contexts": ["OrdinaryClient"]}, self.entries(["OrdinaryClient"])[1]]
+        platform = FakePlatform(rc=1)
+        for side in ("after", "before"):
+            platform.out[f"extcheck-{side}-0"] = canary("ОбщийМодуль.Первый.Модуль", mode)
+            platform.out[f"extcheck-{side}-1"] = canary(OBJ_OBJ, mode)
+
+        def read(entry):
+            return "Процедура П()\nКонецПроцедуры" if entry["path"] == common else OBJ
+
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    platform.out["extcheck-before-1"] = canary(OBJ_OBJ, "Сервер")
+                covered = {}
+                run = self.tmp / str(missing)
+                extended_check.run(
+                    platform, run, self.root, entries, read, read,
+                    lambda _: '<CommonModule uuid="cm"><Global>true</Global></CommonModule>',
+                    ordinary=True, covered=covered,
+                )
+                self.assertIn("OrdinaryClient", covered[common])
+                self.assertEqual("OrdinaryClient" in covered.get(OBJ_PATH, ()), not missing)
+                for side in ("after", "before"):
+                    self.assertTrue((run / f"extcheck-{side}-0" / common).is_file())
+                    self.assertFalse((run / f"extcheck-{side}-1" / common).exists())
+                    self.assertTrue((run / f"extcheck-{side}-1" / OBJ_PATH).is_file())
+
     def test_strip_vars(self):
         text = "&НаКлиенте\r\nПерем А;\r\nПерем Б Экспорт;\r\n\r\nПроцедура П()\r\n\tПерем В;\r\nКонецПроцедуры\r\n"
         out = extended_check.strip_vars(text)
@@ -165,10 +196,10 @@ class ExtCheckFormsTest(unittest.TestCase):
         self.assertEqual(platform.calls[-1], ("/DeleteCfg", "extcheck-delete"))
 
     def test_not_compiled(self):
-        """Канарейки формы нет — Конфигуратор форму отбросил: «не скомпилирован», а не «чисто»."""
+        """Отсутствие контрольной ошибки оставляет форму без подтверждения."""
         _, res, _ = self.run_check(FakePlatform(after=canary(OBJ_OBJ), before=canary(OBJ_OBJ), rc=1))
         self.assertEqual([(r["module"], r["outcome"]) for r in res], [(FORM_PATH, "skipped")])
-        self.assertIn("не скомпилирован", res[0]["message"])
+        self.assertIn("проверка не подтверждена", res[0]["message"])
 
     def test_parse_error_without_canary(self):
         """Ошибка разбора останавливает компиляцию до канарейки: модуль с новой ошибкой — находка, а не «отброшен»."""
@@ -179,7 +210,7 @@ class ExtCheckFormsTest(unittest.TestCase):
         self.assertIn("КонецПроцедуры", res[0]["message"])
 
     def test_dropped_with_possible_only(self):
-        """«Возможно ошибочн…» без канарейки — не доказательство компиляции: модуль «не скомпилирован»."""
+        """«Возможно ошибочн…» без канарейки — не доказательство компиляции: проверка не подтверждена."""
         possible = f'otk_check {FORM_OBJ} Возможно ошибочное свойство: "Х"\n'
         _, res, _ = self.run_check(FakePlatform(after=possible + canary(OBJ_OBJ), before=canary(OBJ_OBJ), rc=1))
         self.assertEqual([(r["module"], r["outcome"]) for r in res], [(FORM_PATH, "skipped")])
@@ -222,7 +253,7 @@ class ExtCheckFormsTest(unittest.TestCase):
         _, res, _ = self.run_check(FakePlatform(before="", after=canary(OBJ_OBJ), rc=1))
         msgs = {r["module"]: r["message"] for r in res if r["outcome"] == "skipped"}
         self.assertIn("не сравнить с «было»", msgs[FORM_PATH])
-        self.assertIn("модуль не скомпилирован", msgs[FORM_PATH])
+        self.assertIn("проверка не подтверждена", msgs[FORM_PATH])
         self.assertIn("не сравнить с «было»", msgs[OBJ_PATH])
         self.assertFalse([r for r in res if r["outcome"] == "compile-error"])
 
@@ -236,7 +267,7 @@ class ExtCheckFormsTest(unittest.TestCase):
         self.assertIn("не сравнить с «было»", msgs[FORM_PATH])
         self.assertIn("контрольная ошибка не достигнута", msgs[FORM_PATH])
         self.assertNotIn("отбросил", msgs[FORM_PATH])
-        self.assertIn("модуль не скомпилирован", msgs[OBJ_PATH])
+        self.assertIn("проверка не подтверждена", msgs[OBJ_PATH])
         self.assertFalse([r for r in res if r["outcome"] == "compile-error"])
 
     def test_same_error_without_canary_is_not_dropped(self):
@@ -251,7 +282,7 @@ class ExtCheckFormsTest(unittest.TestCase):
         msgs = {r["module"]: r["message"] for r in res if r["outcome"] == "skipped"}
         self.assertIn("контрольная ошибка не достигнута", msgs[FORM_PATH])
         self.assertNotIn("отбросил", msgs[FORM_PATH])
-        self.assertIn("модуль не скомпилирован", msgs[OBJ_PATH])
+        self.assertIn("проверка не подтверждена", msgs[OBJ_PATH])
         self.assertNotIn(FORM_PATH, covered)          # пара не подтверждена — модуль не покрыт
         s = self.summary(res, note, covered)
         self.assertEqual((s["code"], s["verdict"]),

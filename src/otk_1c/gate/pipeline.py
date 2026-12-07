@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from .. import analyzers, checks, config, critical, model
+from ..analyzers import bsla_cache
 from ..errors import InfraError
-from ..probes import build as build_mod, designer_check, edt
+from ..probes import build as build_mod, designer_check, edt, ext_evidence
 from ..probes.platform import Platform, find_platform, platform_version
 from ..sources import (
     checkout,
@@ -77,7 +78,7 @@ def platform_names(cfg: dict) -> tuple[dict[str, set[str]], str | None]:
 
 
 # находки статики, которые у расширения без выгрузки основной конфигурации могут быть ложными
-UNRESOLVED_WITHOUT_PARENT = ("metadata-ref", "common-method", "form-name")
+UNRESOLVED_WITHOUT_PARENT = ("metadata-ref", "common-method", "form-name", "query-field")
 
 
 def static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_arg: str | None = None,
@@ -87,6 +88,17 @@ def static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_ar
     gate (checks.Gate) — решения по проверкам bslls и platform-api; без него — по [checks] настроек."""
     with ExitStack() as resources:
         return _static_step(repo, cfg, run_dir, plan_path, parent_arg, gate, index_cache_dir, resources)
+
+
+def _finish_builtin_findings(findings: list, missing_parent: bool, gate: checks.Gate, src: str) -> None:
+    if missing_parent:
+        for f in findings:
+            if f["severity"] == "error" and f["check"] in UNRESOLVED_WITHOUT_PARENT:
+                f["severity"] = "warning"
+                f["message"] += " (нет --parent: возможно, объект основной конфигурации)"
+    if gate.on_blocker:
+        for item in findings:
+            gate.finding(src, item)
 
 
 def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_arg: str | None,
@@ -150,18 +162,15 @@ def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_a
     metadata = gate.enabled("metadata")
     checked: set[str] = set()
     findings = static.run(repo, plan, ix, read_head, api, read_parent, lay, metadata=metadata, names=names,
-                          checked=checked)
+                          checked=checked, on_finding=(lambda f: gate.finding(src, f))
+                          if gate.on_blocker and not cfg["project"].get("extension") else None)
     if api and api.hidden_note():
         api_info["notes"] = list(api_info.get("notes", [])) + [api.hidden_note()]
     deps, dep_findings = (static.dependents(lambda: tree_root() / src, plan, ix, checked=checked,
                                                modules=source.modules if source else None)
                           if metadata else ({}, []))
     findings.extend(dep_findings)
-    if cfg["project"].get("extension") and not parent:
-        for f in findings:
-            if f["severity"] == "error" and f["check"] in UNRESOLVED_WITHOUT_PARENT:
-                f["severity"] = "warning"
-                f["message"] += " (нет --parent: возможно, объект основной конфигурации)"
+    _finish_builtin_findings(findings, cfg["project"].get("extension") and not parent, gate, src)
     t2 = time.time()
     an_findings, an_info = analyzers.run(cfg, repo, run_dir, plan, tree_root, parent, lay, read_head, ix, gate)
     critical.require_coverage(plan, an_info, gate.infra)
@@ -328,6 +337,13 @@ class GateOptions:
     include_new: tuple[str, ...] = ()
     history_days: int | None = None
     verify_worktree: bool = False
+    all_new_selected: bool = False
+    on_blocker: Callable[[str], None] | None = None
+    on_plan: Callable[[str], None] | None = None
+    explain_profile: Callable[[dict], dict] | None = None
+    on_static: Callable[[dict], None] | None = None
+    reuse_bsla: bool = False
+    reuse_extcheck: bool = False
 
 
 def gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log = print) -> dict[str, Any]:
@@ -367,6 +383,12 @@ def _capture_parent(repo: Path, cfg: dict, root: Path | None, opts: GateOptions,
     return current, digest, dataclasses.replace(opts, parent=str(mirror))
 
 
+def _ext_evidence(opts: GateOptions, admitted: workspace.Admission | None) -> ext_evidence.Evidence | None:
+    if opts.reuse_extcheck and opts.strict_ci and opts.exclusive_checkout and admitted is not None:
+        return ext_evidence.Evidence()
+    return None
+
+
 def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log,
               leases: ExitStack, parent: Path | None) -> dict[str, Any]:
     if opts.strict_ci and opts.static_only:
@@ -384,9 +406,12 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
     if vendor_prep:
         opts = dataclasses.replace(opts, head_dir=str(vendor_prep["head"]), base_dir=str(vendor_prep["base"]))
     gate = checks.Gate(cfg)
+    gate.on_blocker = opts.on_blocker
     timings: dict[str, float] = {}
     plan, plan_path = _plan_step(repo, cfg, run_dir, opts, gate, vendor_prep, timings, log,
                                  history_leases=leases, parent_digest=parent_digest)
+    if opts.on_plan:
+        opts.on_plan(model.plan_id(plan))
     if days is not None:
         history.prune(repo, days)
     start = time.perf_counter()
@@ -403,10 +428,16 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
         extraction = sum(materials or ()) - prior_materialization
         timings["checkout.verify"] = round(max(0, time.perf_counter() - start - extraction), 3)
     token = workspace.verified_checkout.set(admitted)
+    evidence = _ext_evidence(opts, admitted)
+    cache_token = ext_evidence.active.set(evidence)
+    reuse = opts.reuse_bsla and opts.strict_ci and opts.exclusive_checkout and isinstance(admitted, checkout.Admission)
+    session = bsla_cache.Session(plan) if reuse else None
+    bsla_token = bsla_cache.active.set(session)
     try:
         summary = _execute_plan(repo, cfg, run_dir, opts, gate, timings, plan, plan_path, vendor_prep, log)
         start = time.perf_counter()
         stale = bool(admitted and not admitted.stable())
+        stale |= session is not None and session.changed()
         stale |= parent_check is not None and not parent_check()
         verify_worktree = opts.verify_worktree or opts.managed_checkout or opts.exclusive_checkout or opts.include_new
         if opts.staged or (opts.worktree and verify_worktree):
@@ -434,8 +465,12 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
             ref = history.save(repo, run_dir, plan, cfg, opts, gate.mode)
             (run_dir / "history-ref").write_text(ref + "\n", encoding="ascii")
             log(f"История ОТК — {ref}")
+        bsla_cache.finish(summary, stale)
+        ext_evidence.finish(summary, stale)
         return summary
     finally:
+        bsla_cache.active.reset(bsla_token)
+        ext_evidence.active.reset(cache_token)
         workspace.verified_checkout.reset(token)
 
 
@@ -567,7 +602,7 @@ def _plan_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: ch
         head_sha, src, source_detected = git_plan_source(repo, head, project, opts.source)
         if source_detected:
             log(f"выгрузка — {src} (в корне репозитория; project.source не задан)")
-        if opts.worktree:
+        if opts.worktree and not opts.all_new_selected:
             others = gitdiff.git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", src)
             untracked = [name for name in others.split("\0") if name and name not in opts.include_new]
         plan = collect_mod.collect(repo, opts.base, head, src, env["contexts"], env["ordinaryApplication"],
@@ -615,6 +650,9 @@ def _plan_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: ch
         log(f"сценарии: тестов {sum(len(e['tests']) for e in exts)}, выбрано {len(plan['scenarios'])}")
     plan["smoke"] = smoke_forms(plan["forms"], cfg.get("smoke", {})) if gate.enabled("smoke") else []
     _record_contract(plan, opts, cfg, gate, parent_digest)
+    if opts.explain_profile:
+        plan["profileExplanation"] = opts.explain_profile(plan)
+        log(plan["profileExplanation"]["summary"])
     plan["notes"] = notes
     (run_dir / "input-check.json").unlink(missing_ok=True)
     plan_path.write_text(collect_mod.dumps(plan), encoding="utf-8")
@@ -635,6 +673,8 @@ def _probe_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, plan: d
     static_res = static_step(repo, cfg, run_dir, plan_path, opts.parent, gate,
                              index_cache_dir=workspace.run_dir(cfg, repo) / "cache" / "metadata")
     timings["static"] = round(time.time() - t, 1)
+    if opts.on_static:
+        opts.on_static(static_res)
     static_fail = any(f["severity"] == "error" for f in static_res["findings"])
     log(f"статика: ошибок {sum(1 for f in static_res['findings'] if f['severity'] == 'error')} "
         f"({timings['static']} c)")

@@ -14,6 +14,7 @@ from typing import Callable
 
 from .. import lang
 from ..sources import bsl, contexts, layout
+from . import query_fields
 from .platform_api import platform_names
 
 _N = r"[A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*"
@@ -333,7 +334,7 @@ def missing_form_handlers(m):
 
 
 # правила по модулю (порядок — порядок находок) и по плану целиком; новое правило — функция и запись здесь
-RULES = (manager_refs, common_calls, strings, platform_api, missing_form_handlers)
+RULES = (manager_refs, common_calls, strings, query_fields.check, platform_api, missing_form_handlers)
 
 
 def module_locals(entry, parsed, index, read_head, lay):
@@ -351,7 +352,7 @@ def module_locals(entry, parsed, index, read_head, lay):
 
 
 def run(repo, plan, index, read_head, api=None, read_parent=None, lay=layout.DESIGNER, metadata=True,
-        names=None, checked=None):
+        names=None, checked=None, on_finding=None):
     """Статические проверки плана: правила RULES по каждому модулю, затем PLAN_RULES. read_head(rel) — текст
     файла выгрузки в проверяемой редакции; api — apicheck.ApiChecker (методы и типы платформы) или None;
     names — словарь имён платформы, когда api нет (иначе — api.names);
@@ -372,6 +373,9 @@ def run(repo, plan, index, read_head, api=None, read_parent=None, lay=layout.DES
 
         def emit(check, severity, line, message, _p=entry["path"]):
             findings.append({"check": check, "severity": severity, "module": _p, "line": line, "message": message})
+
+            if on_finding:
+                on_finding(findings[-1])
 
         m = ModuleContext(entry, parsed, changed_lines(entry, parsed), parsed.sanitized.split("\n"),
                           module_locals(entry, parsed, index, read_head, lay), emit, index, checker, read_head, lay,

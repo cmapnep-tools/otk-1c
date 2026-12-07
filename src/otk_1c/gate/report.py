@@ -875,6 +875,13 @@ def brief(summary, top=10):
     return "\n".join(lines + _timing_lines(summary)) + "\n"
 
 
+def item_location(item):
+    file = item.get("file")
+    if file and item.get("line") is not None:
+        return f"{file}:{item['line']}"
+    return file or ""
+
+
 def markdown(summary):
     summary = public_summary(summary)
     lines = _head_lines(summary)
@@ -907,9 +914,13 @@ def markdown(summary):
     if not warnings:
         lines.append("нет")
     lines += ["", f"## Не проверено ({len(summary['notChecked'])})"]
-    lines += [f"- {i['what']}" + (f": `{finding_place(i)}`" if i.get("file") else "") + f" — {i['reason']}"
-              + (f"; закроет: {needs_text(i['needs'])}" if i.get("needs") else "")
-              for i in summary["notChecked"]] or ["нет"]
+    for item in summary["notChecked"]:
+        location = item_location(item)
+        place = f": `{location}`" if location else ""
+        needs = f"; закроет: {needs_text(item['needs'])}" if item.get("needs") else ""
+        lines.append(f"- {item['what']}{place} — {item['reason']}{needs}")
+    if not summary["notChecked"]:
+        lines.append("нет")
     lines += ["", f"## Не покрыто этим прогоном ({len(summary['uncovered'])})"]
     groups = collections.defaultdict(list)
     for i in summary["uncovered"]:

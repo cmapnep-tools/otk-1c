@@ -21,13 +21,15 @@
 Ошибка «первой стадии» компиляции (тип не определён, число параметров, «уже определена») скрывает в своём
 режиме неизвестные имена: модуль в этом режиме — «проверен частично» (skipped), а не «чисто».
 """
+import json
 import re
+import time
 import uuid
 from pathlib import Path
 
 from ...errors import InfraError
 from ...sources import bsl, layout, revision
-from .. import ib_tools
+from .. import ext_evidence, ib_tools
 from ..designer_check import module_file, parse
 from ..edt import list_name
 from ..platform import CHECK_MODES, check_modes
@@ -114,6 +116,17 @@ def to_interceptors(text):
         else:
             out.append(line)
     return "\n".join(out), inserted
+
+
+def object_interceptors(text, canary):
+    """После удаления Перем контрольные процедуры можно поставить перед исполняемым телом."""
+    source = strip_vars(text)
+    transformed, inserted = to_interceptors(source)
+    if not bsl.parse(source).code_lines:
+        return transformed + canary, inserted
+    # Префикс вне директив исходника. Каждая его строка сдвигает исходные номера.
+    shift = canary.count("\n")
+    return canary + transformed, list(range(1, shift + 1)) + [i + shift for i in inserted]
 
 
 def source_line(ext_line, inserted):
@@ -281,6 +294,16 @@ def ib_names(source, lay, units, texts):
     return sorted(n for n in names if n)
 
 
+def _timed(key, call, *args, **kwargs):
+    start = time.perf_counter()
+    try:
+        return call(*args, **kwargs)
+    finally:
+        evidence = ext_evidence.active.get()
+        if evidence:
+            evidence.seconds[key] = round(time.perf_counter() - start, 3)
+
+
 def _check(platform, run_dir, props, config_root, units, side, objects=(), fmt=None, ordinary=False):
     """units — {путь в выгрузке: (Addr, описание общего модуля или None, текст, модуль плана)}. Возвращает словарь:
     findings [(путь или None, строка, сообщение, режим или None)] — по записи на режим; masked {путь: режимы с
@@ -300,8 +323,8 @@ def _check(platform, run_dir, props, config_root, units, side, objects=(), fmt=N
             new_text, maps[rel] = to_interceptors(text)
             gen[a.name] = (flags, new_text + canary)
             continue
-        new_text, maps[rel] = to_interceptors(strip_vars(text))
-        files.append((a, new_text + canary))
+        new_text, maps[rel] = object_interceptors(text, canary)
+        files.append((a, new_text))
         if a.collection == "CommonForms":   # общая форма — объект верхнего уровня (описание пишет _form_files)
             objects.append({"collection": "CommonForms", "name": a.name, "tag": "CommonForm", "xml": ""})
     ib_tools.generate_test_extension(target, props, name=EXT, prefix="kc_", modules=gen, objects=objects)
@@ -313,11 +336,17 @@ def _check(platform, run_dir, props, config_root, units, side, objects=(), fmt=N
                 ib_tools.write(target / layout.DESIGNER.module_path(a), new_text)
     except ValueError as e:
         return {"failed": str(e)}
-    rc, _, out = platform.load_dir(target, extension=EXT, label=f"extcheck-load-{side}")
-    if rc:
-        return {"failed": f"загрузка {EXT}: {out[-300:]}"}
-    rc, _, out = platform.designer("/CheckModules", *(check_modes(ordinary)), "-Extension", EXT,
-                                   label=f"extcheck-{side}")
+    evidence = ext_evidence.active.get()
+    if evidence and evidence.hit:
+        rc, out = evidence.logs[side]
+    else:
+        rc, _, out = _timed("load-" + side, platform.load_dir, target, extension=EXT, label=f"extcheck-load-{side}")
+        if rc:
+            return {"failed": f"загрузка {EXT}: {out[-300:]}"}
+        rc, _, out = _timed("check-" + side, platform.designer, "/CheckModules", *check_modes(ordinary),
+                            "-Extension", EXT, label=f"extcheck-{side}")
+        if evidence and evidence.ready:
+            evidence.logs[side] = [rc, out]
     findings, masked, compiled = [], {}, {}
     for f in parse(out):
         rel = f["file"]
@@ -378,7 +407,6 @@ def run(platform, run_dir, config_root, entries, read_base, read_head, read_xml,
     if not entries:
         return [], ""
     props = ib_tools.base_properties(config_root, getattr(platform, "bin", None))
-    fmt = props["format"]
     by_rel = {}
     for e in entries:
         rel = lay.to_designer(e["path"])
@@ -395,18 +423,65 @@ def run(platform, run_dir, config_root, entries, read_base, read_head, read_xml,
         text = read_base(e) if e["status"] != "A" else None
         if text is not None:              # пустой модуль в «было» существует: это не новый модуль
             base[rel] = unit(rel, a, e, text)
-    # объекты основной конфигурации, на которые ссылаются модули, заимствуются: иначе расширенная проверка в
-    # расширении считает их «возможно ошибочными свойствами»; один набор для обеих редакций
+    # Ошибка глобального общего модуля останавливает компиляцию остальных модулей
+    # в том же режиме. Канарейку каждого такого модуля запускаем изолированно.
+    groups = {}
+    for rel, (_, xml, _, _) in head.items():
+        key = rel if xml and re.search(r"<Global>\s*true\s*</Global>", xml, re.I) else None
+        groups.setdefault(key, []).append(rel)
+
+    evidence = ext_evidence.active.get()
+    if evidence and evidence.ready:
+        labels = []
+        for i, paths in enumerate(groups.values()):
+            suffix = f"-{i}" if len(groups) > 1 else ""
+            labels.append("after" + suffix)
+            if any(p in base for p in paths):
+                labels.append("before" + suffix)
+        inputs = [[p, xml, text, base[p][2] if p in base else None] for p, (_, xml, text, _) in head.items()]
+        evidence.start(inputs, check_modes(ordinary), props, labels, run_dir)
+
+    results, notes = [], []
+    for index, paths in enumerate(groups.values()):
+        suffix = f"-{index}" if len(groups) > 1 else ""
+        found, note = _check_group(
+            platform, run_dir, config_root, props, ordinary, covered, suffix,
+            {p: by_rel[p] for p in paths}, {p: head[p] for p in paths}, {p: base[p] for p in paths if p in base},
+        )
+        results.extend(found)
+        if note:
+            notes.append(note)
+    if evidence and evidence.ready:
+        evidence.complete = (not results and not notes and bool(covered) and bool(head)
+                             and all(covered.get(e["path"]) and set(e.get("contexts") or ()) <= covered[e["path"]]
+                                     for e in entries))
+        status = "hit" if evidence.hit else "miss"
+        audit = {"cache": status, "origin": evidence.origin, "seconds": evidence.seconds,
+                 "logs": evidence.logs, "complete": evidence.complete}
+        (Path(run_dir) / "extcheck-evidence.json").write_text(json.dumps(audit, ensure_ascii=False), "utf8")
+        notes.append(f"extCheck cache {status}, журналы Конфигуратора: {evidence.origin}")
+    return results, "; ".join(notes)
+
+
+def _check_group(platform, run_dir, config_root, props, ordinary, covered, suffix, by_rel, head, base):
+    """Одинаковое заимствование объектов и отдельные журналы для каждой пары проверок."""
+    fmt = props["format"]
     texts = [t for _, _, t, _ in head.values()] + [t for _, _, t, _ in base.values()]
     objects = objects_for(config_root, [a for a, _ in by_rel.values()], texts, fmt)
     try:
-        after = _check(platform, run_dir, props, config_root, head, "after", objects, fmt, ordinary)
+        after = _check(platform, run_dir, props, config_root, head, "after" + suffix, objects, fmt, ordinary)
         if "failed" in after:             # временное расширение не загрузилось — модули не проверены, а не «чисто»
             raise Failed(after["failed"])
-        before = _check(platform, run_dir, props, config_root, base, "before", objects, fmt, ordinary) if base else \
-            {"findings": [], "masked": {}, "compiled": {}}
+        if base:
+            before = _check(platform, run_dir, props, config_root, base, "before" + suffix, objects, fmt, ordinary)
+        else:
+            before = {"findings": [], "masked": {}, "compiled": {}}
     finally:
-        platform.delete_extension(EXT, label="extcheck-delete")
+        evidence = ext_evidence.active.get()
+        if not evidence or not evidence.hit:
+            cleanup = _timed("delete" + suffix, platform.delete_extension, EXT, label="extcheck-delete" + suffix)
+            if cleanup and cleanup[0]:
+                raise Failed(f"не удалось удалить {EXT}: {cleanup[2][-300:]}")
     return compare(by_rel, head, base, after, before, covered)
 
 
@@ -484,7 +559,7 @@ def _new_findings(by_rel, base, after, before, skipped):
 
 def compare(by_rel, head, base, after, before, covered=None):
     """Новые замечания «стало» относительно «было» (ключ — модуль, сообщение, режим) и примечания по модулям:
-    «проверен частично» (маскировка), «не скомпилирован» (нет канарейки и ошибок модуля) либо «контрольная ошибка
+    «проверен частично» (маскировка), «проверка не подтверждена» (нет канарейки и ошибок) либо «контрольная ошибка
     не достигнута» (компиляция остановилась на ошибке модуля), нет сравнения с «было». covered —
     необязательный словарь пар «путь модуля -> контексты с доказанной компиляцией» для отчёта о покрытии."""
     results, notes, skipped = [], [], {}
@@ -505,7 +580,7 @@ def compare(by_rel, head, base, after, before, covered=None):
             why = ("контрольная ошибка не достигнута: компиляция остановилась на ошибке модуля — полнота "
                    "проверки не подтверждена")
         else:
-            why = "модуль не скомпилирован во временном расширении (Конфигуратор его отбросил)"
+            why = "Конфигуратор не выдал контрольную ошибку модуля во временном расширении — проверка не подтверждена"
         # причина, по которой модуль уже пропущен (сбой проверки «было»), не теряется
         skipped[rel] = f"{skipped[rel]}; {why}" if rel in skipped else why
     new = {key: modes for key, modes in new.items() if key[0] not in skipped}

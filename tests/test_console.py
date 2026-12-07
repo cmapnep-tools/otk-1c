@@ -136,7 +136,9 @@ class TestConsole(unittest.TestCase):
         self.assertTrue(out["result"]["isError"])
         self.assertIn("не описана", out["result"]["content"][0]["text"])
         tools_list = mcp.dispatch(con, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-        self.assertEqual(len(tools_list), 7)
+        self.assertEqual({item["name"] for item in tools_list},
+                         {"ib_query", "ib_check", "ib_metadata", "ib_bases", "ib_eventlog", "tj_report",
+                          "ib_disconnect", "otk_profiles"})
 
 
 class CliConsoleJsonTest(unittest.TestCase):

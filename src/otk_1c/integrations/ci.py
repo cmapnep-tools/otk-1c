@@ -25,13 +25,13 @@ from .. import config
 from ..gate import pipeline, report
 from ..probes import designer_check
 from ..sources import gitdiff, workspace
-from . import forgejo_artifacts
+from . import forgejo_artifacts, profile_run
 
 # Целевая ветка запроса на слияние: GitHub Actions и Forgejo/Gitea, GitLab CI, Jenkins (multibranch)
 TARGET_VARS = ("GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "CHANGE_TARGET")
 GATE_ARTIFACTS = ("summary.html", "summary.md", "summary.json", "junit.xml", "problems.txt", "summary.sarif")
 DESIGNER_ARTIFACTS = ("designer-check.md", "junit-designer-check.xml")
-PUBLIC_ARTIFACTS = set(GATE_ARTIFACTS) | set(DESIGNER_ARTIFACTS)
+PUBLIC_ARTIFACTS = set(GATE_ARTIFACTS) | set(DESIGNER_ARTIFACTS) | {"profile-result.json"}
 PRIVATE_ARTIFACTS = {"otk.json", "static.json", "run.json", "designer.json", "designer-check.json",
                      "designer-check.out", "control-check.out", "control-check-ext.out"}
 
@@ -99,7 +99,7 @@ def _publish(name, run_dir, names, log, dest=None):
                            for path in (root, target)):
                         raise ValueError(f"каталог --artifacts {root} пересекается с каталогом прогона {previous}")
                 # Удаляем файлы плоской публикации gate до копирования нового комплекта.
-                for artifact in PRIVATE_ARTIFACTS | set(GATE_ARTIFACTS):
+                for artifact in PRIVATE_ARTIFACTS | set(GATE_ARTIFACTS) | {"profile-result.json"}:
                     _unlink_legacy_artifact(root / artifact)
             log(f"артефакты: {collect_artifacts(files, dest, run_dir)} файлов в {dest}")
         else:
@@ -143,6 +143,16 @@ def main(a):
 
     log = lambda m: print(m, flush=True)   # noqa: E731
     repo = Path(gitdiff.git(a.repo or checkout_dir(), "rev-parse", "--show-toplevel").strip())
+    if directory := getattr(a, "profile_policy", None):
+        if a.action != "gate":
+            raise ValueError("--profile-policy применяется к ci gate")
+        base = a.base
+        if not base and (target := pr_target()):
+            base = ensure_base(repo, target, log)
+        result = profile_run.execute(repo, directory, None, "revision", base=base, designer=a.designer, log=log)
+        _publish("otk-gate", Path(result["runDir"]), [*GATE_ARTIFACTS, "profile-result.json"], log,
+                 getattr(a, "artifacts", None))
+        return result["code"]
     cfg = config.load(repo, defer_source=a.action == "gate")
     log(f"из переменных OTK_*: {', '.join(sorted(config.env_values())) or 'ничего'}")
     run_dir = workspace.run_dir(cfg, repo)

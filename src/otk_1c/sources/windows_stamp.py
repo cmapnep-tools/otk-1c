@@ -1,0 +1,115 @@
+"""NTFS checkout scan. Query authoritative metadata, never link counts from directory listings."""
+import ctypes as c
+import hashlib
+import os
+import stat
+import struct
+from ctypes import wintypes as w
+
+_kernel = c.WinDLL("kernel32", use_last_error=True)
+_query = getattr(c.WinDLL("ntdll"), "NtQueryInformationByName", None)
+if _query:
+    _query.argtypes = [c.c_void_p, c.c_void_p, c.c_void_p, w.ULONG, w.ULONG]
+    _query.restype = w.LONG
+_notify = _kernel.FindFirstChangeNotificationW
+_notify.argtypes = [w.LPCWSTR, w.BOOL, w.DWORD]
+_notify.restype = w.HANDLE
+_wait = _kernel.WaitForSingleObject
+_wait.argtypes = [w.HANDLE, w.DWORD]
+_close = _kernel.FindCloseChangeNotification
+_close.argtypes = [w.HANDLE]
+
+
+class _Name(c.Structure):
+    _fields_ = [("length", w.USHORT), ("capacity", w.USHORT), ("value", w.LPWSTR)]
+
+
+class _Object(c.Structure):
+    _fields_ = [("size", w.ULONG), ("root", w.HANDLE), ("name", c.POINTER(_Name)),
+                ("flags", w.ULONG), ("security", c.c_void_p), ("quality", c.c_void_p)]
+
+
+class _Stat(c.Structure):
+    _fields_ = [(key, c.c_ulonglong) for key in ("identity", "created", "accessed", "written",
+                                                  "changed", "allocated", "size")]
+    _fields_ += [(key, w.ULONG) for key in ("attributes", "tag", "links", "access")]
+
+
+def device(root):
+    """Restrict native paths to a local NTFS volume. Other filesystems use the portable scan."""
+    if not _query or not root.is_absolute() or len(root.drive) != 2:
+        return None
+    buf = c.create_unicode_buffer(1024)
+    if not _kernel.GetVolumeInformationW(root.anchor, None, 0, None, None, None, buf, len(buf)) or buf.value != "NTFS":
+        return None
+    if not _kernel.QueryDosDeviceW(root.drive, buf, len(buf)) or not buf.value.startswith("\\Device\\HarddiskVolume"):
+        return None
+    return buf.value
+
+
+def _scan(root, source, volume):
+    # FILE_STAT_INFORMATION (68) includes ChangeTime, FileId and NumberOfLinks in one lookup.
+    name = _Name()
+    obj = _Object(c.sizeof(_Object), None, c.pointer(name), 0x1000, None, None)  # OBJ_DONT_REPARSE
+    status = (c.c_size_t * 2)()
+    info = _Stat()
+    args = c.byref(obj), c.byref(status), c.byref(info), c.sizeof(info), 68
+    top = root.lstat()
+    if not stat.S_ISDIR(top.st_mode) or top.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    digest = hashlib.sha256(f"otk-ntfs-v1:{top.st_dev}:{top.st_ino}\0".encode())
+    dirs = set()
+    for rel in source.files:
+        parent = rel.rpartition("/")[0]
+        while parent and parent not in dirs:
+            dirs.add(parent)
+            parent = parent.rpartition("/")[0]
+    remaining = set(source.files)
+    pending = [(str(root), "")]
+    while pending:
+        path, prefix = pending.pop()
+        with os.scandir(path) as listing:
+            entries = sorted(listing, key=lambda e: e.name)
+        for entry in entries:
+            rel = prefix + entry.name
+            full = volume + entry.path[2:]
+            size = len(full.encode("utf-16-le"))
+            if size > 65532:
+                return None
+            name.value = full
+            name.length, name.capacity = size, size + 2
+            if _query(*args) != 0 or status[1] != c.sizeof(info):
+                return None
+            if info.tag or info.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not info.identity or not info.changed:
+                return None
+            if info.attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+                if rel not in dirs:
+                    return None
+                dirs.remove(rel)
+                pending.append((entry.path, rel + "/"))
+            elif rel in remaining and info.links == 1 and not info.attributes & stat.FILE_ATTRIBUTE_DEVICE:
+                remaining.remove(rel)
+            else:
+                return None
+            digest.update(rel.encode() + b"\0")
+            digest.update(struct.pack("<QQQQI", info.identity, info.size, info.written, info.changed, info.attributes))
+    return digest.hexdigest() if not dirs and not remaining else None
+
+
+def scan(root, source, volume, *, initial=False):
+    # Catch writes behind the cursor, including additions to directories already enumerated.
+    watch = _notify(str(root), True, 0x15f)  # names, attributes, size, write, creation and security
+    if watch == c.c_void_p(-1).value:
+        return None
+    try:
+        result = _scan(root, source, volume)
+        state = _wait(watch, 0)
+        if state == 258:  # WAIT_TIMEOUT
+            return result
+        # Enumerating a freshly populated subtree can emit a deferred last-write notification.
+        # Only before admission, require a second identical scan with a fresh, quiet watch.
+        if initial and result and state == 0 and scan(root, source, volume) == result:
+            return result
+        return None
+    finally:
+        _close(watch)

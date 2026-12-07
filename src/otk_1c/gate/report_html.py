@@ -129,7 +129,8 @@ def html(summary):
 
     out.append(f'</section><section data-kind="notchecked"><h2>Не проверено ({len(summary["notChecked"])})</h2>')
     for i in summary["notChecked"]:
-        where = f" <code>{_e(report.finding_place(i))}</code>" if i.get("file") else ""
+        location = report.item_location(i)
+        where = f" <code>{_e(location)}</code>" if location else ""
         body = _md(i["reason"]) + (f"<div>закроет: {_e(report.needs_text(i['needs']))}</div>" if i.get("needs") else "")
         out.append(_skip(_e(i["what"]) + where, body))
     out.append("" if summary["notChecked"] else "<p>нет</p>")

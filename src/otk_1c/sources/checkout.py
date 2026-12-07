@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import gitdiff
@@ -181,8 +182,41 @@ else:
         return st.st_ctime_ns
 
 
-def _stamp(root, source, tree):
+def _record(digest, name, path, st):
+    fields = [name, st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, change_token(path, st)]
+    digest.update(json.dumps(fields, ensure_ascii=True).encode() + b"\n")
+
+
+def _ancestry(root, tree, digest):
+    if not root.is_relative_to(tree):
+        return False
+    ancestry = (root, *(path for path in root.parents if path.is_relative_to(tree)))
+    for depth, path in enumerate(reversed(ancestry)):
+        st = path.lstat()
+        if not _directory(path, st):
+            return False
+        _record(digest, depth, path, st)
+    return True
+
+
+def _stamp(root, source, tree, *, initial=False):
     """Include directories (even empty ones), exact spelling, identity, mode and OS change time."""
+    digest = hashlib.sha256()
+    if not _ancestry(root, tree, digest):
+        return None
+    if sys.platform == "win32":
+        from . import windows_stamp
+        volume = windows_stamp.device(root)
+        if volume:
+            stamp = windows_stamp.scan(root, source, volume, initial=initial)
+            if not stamp:
+                return None
+            digest.update(stamp.encode())
+            return digest.hexdigest()
+    return _portable_stamp(root, source, digest)
+
+
+def _portable_stamp(root, source, digest):
     expected_dirs = set()
     for name in source.files:
         parent = name.rpartition("/")[0]
@@ -191,20 +225,6 @@ def _stamp(root, source, tree):
             parent = parent.rpartition("/")[0]
     found = set()
     pending = [root]
-    digest = hashlib.sha256()
-
-    def record(name, path, st):
-        fields = [name, st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, change_token(path, st)]
-        digest.update(json.dumps(fields, ensure_ascii=True).encode() + b"\n")
-
-    if not root.is_relative_to(tree):
-        return None
-    ancestry = (root, *(path for path in root.parents if path.is_relative_to(tree)))
-    for depth, path in enumerate(reversed(ancestry)):
-        st = path.lstat()
-        if not _directory(path, st):
-            return None
-        record(depth, path, st)
     while pending:
         parent = pending.pop()
         for path in sorted(parent.iterdir()):
@@ -221,12 +241,22 @@ def _stamp(root, source, tree):
                 found.add(name)
             else:
                 return None
-            record(name, path, st)
+            _record(digest, name, path, st)
     return digest.hexdigest() if found == source.files.keys() and not expected_dirs else None
 
 
 def _raw_matches(root, source):
-    for name, oid in source.files.items():
+    files = list(source.files.items())
+    if os.name == "nt" and len(files) >= 512:
+        # Bound outstanding reads and futures. A failed shard rejects the entire checkout.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = [pool.submit(_match_blobs, root, files[i::4]) for i in range(4)]
+            return all(job.result() for job in jobs)
+    return _match_blobs(root, files)
+
+
+def _match_blobs(root, files):
+    for name, oid in files:
         with (root / name).open("rb") as stream:
             size = os.fstat(stream.fileno()).st_size
             digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
@@ -265,7 +295,7 @@ def admit(repo, plan, run_dir, cache_dir):
         source = GitSource.open(repo, plan["headSha"], src, run_dir)
         if source is None:
             return None
-        stamp = _stamp(root, source, repo)
+        stamp = _stamp(root, source, repo, initial=True)
         if stamp is None:
             return None
         marker = cache_dir / "checkout-signature-v1"

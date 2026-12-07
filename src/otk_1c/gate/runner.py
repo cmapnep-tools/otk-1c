@@ -10,10 +10,20 @@ from pathlib import Path
 from .. import checks, model
 from ..errors import InfraError
 from ..lang import platform_texts
-from ..probes import build, executors, ib_tools, userbase
+from ..probes import build, executors, ext_evidence, ib_tools, userbase
 from ..probes.executors import owner_of
 from ..probes.platform import Platform, com_progid
 from ..sources import gitdiff, layout
+from . import report
+
+
+def _announce_results(gate, plan, rows):
+    if gate and gate.on_blocker and rows:
+        for finding in report.collect_findings(plan, None, {"results": rows}):
+            if finding["severity"] == "error":
+                gate.announce(f"{finding['file'] or finding['step']}:{finding['line']} "
+                              f"[{finding['rule']}] {finding['message']}")
+                break
 
 
 def ensure_tools(platform, run_dir, env, config_root, extra_renames=()):
@@ -195,6 +205,7 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
         # выгрузка не загружается из-за ошибок в файлах: это находки; пробы без загруженной редакции невозможны
         results = [{"executor": "build", "kind": "load", "module": rel, "owner": rel, "context": "Designer",
                     "outcome": "compile-error", "message": message, "line": None} for rel, message in e.errors]
+        _announce_results(gate, plan, results)
         log(f"сборка: ошибки загрузки выгрузки ({len(results)})")
         return {"timings": {"build": round(time.time() - t, 1)},
                 "notes": ["пробы не выполнялись: выгрузка не загружается в копию ИБ"], "results": results,
@@ -223,11 +234,17 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
     ctx.have.update({"ib": True, "yaxunit": bool(cfe and Path(cfe).exists())})
 
     chosen = [(ex, ex.select(ctx)) for ex in executors.EXECUTORS]
+    evidence = ext_evidence.active.get()
+    if evidence and any(ex.name == "extcheck" and items for ex, items in chosen):
+        started = time.perf_counter()
+        evidence.prepare(ctx, b["action"])
+        ctx.timings["extcheck.prepare"] = round(time.perf_counter() - started, 3)
     for ex, items in chosen:
         if not (items or ctx.handed.get(ex.name)):
             continue
         t = time.time()
         res, note = ex.run(ctx, items)
+        _announce_results(ctx.gate, plan, res)
         ctx.results += res
         if note:
             ctx.notes.append(note)

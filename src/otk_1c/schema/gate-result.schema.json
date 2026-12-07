@@ -23,7 +23,7 @@
   "$defs": {
     "reason": {"type": "object", "required": ["status", "reasonCode", "remediation", "message"],
                "properties": {"status": {"anyOf": [{"enum": ["not-checked", "infra"]}, {"type": "string"}]},
-                              "reasonCode": {"anyOf": [{"enum": ["ib-busy", "ib-auth", "ib-invalid", "no-ib", "no-platform", "no-ibcmd",
+                              "reasonCode": {"anyOf": [{"enum": ["cancelled", "ib-busy", "ib-auth", "ib-invalid", "no-ib", "no-platform", "no-ibcmd",
                                                        "no-license", "no-yaxunit", "no-com", "no-display", "no-analyzer", "critical-rule-unchecked",
                                                        "no-edtcli", "no-help", "no-availability", "no-git", "no-python",
                                                        "no-source", "no-parent", "no-plan", "plan-version", "timeout", "platform-failed", "restore-failed",

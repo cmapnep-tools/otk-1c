@@ -237,7 +237,8 @@ def _analyze(exe, cfg_path, work, timeout):
     try:
         r = subprocess.run([str(exe), "analyze", "-q", "-c", str(cfg_path), "-s", "src", "-w", ".", "-r", "json",
                             "-o", "out"],
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout, cwd=str(work))
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout, cwd=str(work),
+                           env={**os.environ, "SERVER_PORT": "0"})
     except subprocess.TimeoutExpired:
         return None, f"не уложился в {timeout} с (environment.bsllsTimeout)"
     report = out / "bsl-json.json"

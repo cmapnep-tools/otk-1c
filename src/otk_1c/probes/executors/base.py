@@ -84,6 +84,33 @@ def _unknown_columns(query_text: str, field: str) -> bool:
     return alias not in metadata
 
 
+def _batch_field(text: str, field: str, row: int) -> bool:
+    """Есть ли у источника поля собственная явная проекция в предыдущем шаге пакета?"""
+    if field.count(".") != 1 or row < 1:
+        return False
+    alias, column = field.lower().split(".")
+    # Строки и комментарии не участвуют в поиске границ операторов и псевдонимов.
+    clean = re.sub(r'//[^\n]*|"(?:[^"]|"")*"', lambda m: "\n" * m[0].count("\n"), text.lower())
+    lines = clean.split("\n")
+    if row > len(lines) or ";" in lines[row - 1]:
+        return False
+    previous, _, head = "\n".join(lines[:row]).rpartition(";")
+    statement = head + "\n" + "\n".join(lines[row:]).partition(";")[0]
+    if len(re.findall(r"\bвыбрать\b", statement)) != 1:
+        return False
+    sources = [name for name, label in _SOURCE.findall(statement) if (label or name) == alias]
+    if len(sources) != 1 or not sources[0].isidentifier():
+        return False
+    definitions = [part for part in previous.split(";") if sources[0] in _INTO.findall(part)]
+    if len(definitions) != 1:
+        return False
+    projection = _INTO.split(definitions[0], maxsplit=1)[0]
+    if re.search(r"(?:\.|,|\bвыбрать)\s*\*", projection):
+        return False
+    # Явно названные колонки определены даже при параметрах-таблицах в других запросах.
+    return bool(re.search(r"\bкак\s+\w+", projection)) and not re.search(rf"\b{re.escape(column)}\b", projection)
+
+
 def query_result(executor: str, q: dict, ctx: str | None, text: str | None) -> dict:
     """Результат разбора запроса с ошибкой. Не проверено (а не ошибка): таблица без точки в имени, которой нет в
     тексте, — временная таблица другого запроса (менеджер временных таблиц); поле источника, колонок которого
@@ -91,6 +118,11 @@ def query_result(executor: str, q: dict, ctx: str | None, text: str | None) -> d
     pos = query_position(text)
     entry = {"path": q["module"], "owner": q["id"]}
     line = q["line"] + pos[0] - 1 if pos else q["line"]
+    if pos:
+        for first, source in reversed(q.get("batchLines", [])):
+            if first <= pos[0]:
+                line = source + pos[0] - first
+                break
     message = pos[2] if pos else " ".join((text or "").split())[:300]
     tt = _FOREIGN_TT.search(message)
     if tt:
@@ -98,7 +130,9 @@ def query_result(executor: str, q: dict, ctx: str | None, text: str | None) -> d
                          f"временная таблица другого запроса «{tt.group(1) or tt.group(2)}» — без неё не разобрать",
                          line), "query": q["id"]}
     fld = _FIELD.search(message)
-    if fld and q.get("text") and _unknown_columns(q["text"], fld.group(1) or fld.group(2)):
+    field = (fld.group(1) or fld.group(2)) if fld else ""
+    local = field and pos and q.get("batchLines") and _batch_field(q["text"], field, pos[0])
+    if fld and not local and q.get("text") and _unknown_columns(q["text"], field):
         return {**result(executor, "query", entry, ctx, "skipped",
                          f"поле «{fld.group(1) or fld.group(2)}» из параметра-таблицы или ВТ другого запроса — "
                          "колонки при разборе неизвестны", line), "query": q["id"]}

@@ -127,6 +127,18 @@ class TestStatic(unittest.TestCase):
         hits = [f for f in self.findings + self.dep_findings if text in f["message"] and f["severity"] == severity]
         self.assertTrue(hits, f"нет находки «{text}» ({severity}); есть: {self.messages}")
 
+    def test_query_fields_from_full_metadata_index(self):
+        plan = copy.deepcopy(self.plan)
+        entry = next(x for x in plan["modules"] if x["kind"] == "CommonModule")
+        entry["changedMethods"] = [{"name": "Контроль"}]
+        plan["modules"] = [entry]
+        query = ('Процедура Контроль()\n З = Новый Запрос("ВЫБРАТЬ Н.Артикул, Д.Артикул '
+                 'ИЗ Справочник.Номенклатура КАК Н СОЕДИНЕНИЕ Документ.Заказ КАК Д ПО Н.Ссылка=Д.Ссылка");'
+                 '\nКонецПроцедуры')
+        findings = static.run(self.repo, plan, self.ix, lambda rel: query if rel == entry["path"] else self.read(rel))
+        self.assertEqual([(f["line"], f["message"]) for f in findings if f["check"] == "query-field"],
+                         [(2, "Нет поля Артикул в Документ.Заказ")])
+
     def test_metadata_off(self):
         """[checks] metadata = "off": находок правил нет, platform-api решается своим режимом."""
         self.assertTrue(self.findings)
