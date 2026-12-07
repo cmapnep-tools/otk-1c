@@ -6,8 +6,11 @@ import stat
 import struct
 from ctypes import wintypes as w
 
-_kernel = c.WinDLL("kernel32", use_last_error=True)
-_query = getattr(c.WinDLL("ntdll"), "NtQueryInformationByName", None)
+# WinDLL объявлен только для Windows, а mypy проверяет модуль и на других платформах:
+# сам модуль импортируется лишь при os.name == "nt".
+_windll = vars(c)["WinDLL"]
+_kernel = _windll("kernel32", use_last_error=True)
+_query = getattr(_windll("ntdll"), "NtQueryInformationByName", None)
 if _query:
     _query.argtypes = [c.c_void_p, c.c_void_p, c.c_void_p, w.ULONG, w.ULONG]
     _query.restype = w.LONG
