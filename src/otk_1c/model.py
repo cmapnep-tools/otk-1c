@@ -56,6 +56,9 @@ class ModuleEntry(TypedDict):
 
 
 class Query(TypedDict):
+    variant: NotRequired[str]
+    variantResolver: NotRequired[str]
+    originQueries: NotRequired[list[dict[str, Any]]]
     id: str
     module: str
     line: int

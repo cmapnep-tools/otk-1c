@@ -27,7 +27,7 @@ from pathlib import Path
 
 from ..errors import InfraError
 from ..sources import gitdiff, layout, workspace
-from . import edt
+from . import edt, ordinary_form
 
 # «[ERROR] Файл - <путь>: <текст>» (ibcmd) и «Файл - <путь>: <текст>» (Конфигуратор): ошибка в исходниках
 _FILE_ERROR = re.compile(r"^(?:\[ERROR\]\s*)?(?:Файл|File) - (.+?\.(?:xml|bsl|txt|html|json)): (.+?)\s*$", re.M | re.I)
@@ -113,6 +113,10 @@ def form_description(rel, lay=layout.DESIGNER):
     Конфигуратор путь внутри `Ext` принимает за объект метаданных: `CommonForms/Ф/Ext/Form.xml` — это для него
     «CommonForm.Ф.Ext», загрузка падает (rc≠0, 8.3.23). Описание формы (`CommonForms/Ф.xml`,
     `Catalogs/Т/Forms/Ф.xml`) платформа загружает вместе с содержимым формы и её модулем."""
+    if lay is layout.DESIGNER:
+        root, sep, tail = rel.partition("/Ext/")
+        if sep and (tail == "Form.bin" or tail.startswith("Form/")) and lay.form_content(root + ".xml"):
+            return root + ".xml"
     a = lay.parse(rel)
     if a is None:                          # файл содержимого формы: …/Ext/Form.xml
         module = lay.form_module(rel)
@@ -137,6 +141,8 @@ def _load_list(changes, lay=layout.DESIGNER):
         if status == "A" and not rel.endswith(".bsl"):
             return None                     # новый объект метаданных — надёжнее полная загрузка
         desc = form_description(rel, lay)
+        if desc is None and "/Ext/" in rel and lay.form_content(rel.partition("/Ext/")[0] + ".xml"):
+            return None  # unknown form component: use the complete dump
         if desc is None:
             files.add(rel)
         else:                               # форма грузится описанием: модуль и содержимое — вместе с ним
@@ -310,7 +316,8 @@ def _check_lfs(dump, files, *, git_snapshot=False):
     поэтому проверяются и её содержимое с модулем — платформа читает их вместе с описанием."""
     if files is not None:
         contents = _form_contents(files)
-        files = files + contents + [layout.DESIGNER.form_module(c) for c in contents]
+        binaries = [Path(c).with_suffix(".bin").as_posix() for c in contents]
+        files = files + contents + binaries + [layout.DESIGNER.form_module(c) for c in contents]
     found = workspace.lfs_pointers(dump, files)
     if found:
         if git_snapshot:
@@ -330,16 +337,17 @@ def _load(platform, run_dir, dump, files, extension, state, new_state, modules=N
         return {"action": "up-to-date", "commit": new_state["commit"]}
     src_layout = layout.detect(dump)
     _check_lfs(dump, files if src_layout is layout.DESIGNER else None, git_snapshot=git_snapshot)
+    if src_layout is layout.DESIGNER:
+        ordinary_form.validate_load(dump, None if files is None else _form_contents(files))
     admission = workspace.verified_checkout.get()
-    if admission is not None and admission.root == Path(dump):
-        # A failed/interrupted load must not leave a reusable receipt for the old DB state.
-        receipt = state_path(run_dir, platform.ib)
-        try:
-            receipt.unlink(missing_ok=True)
-        except OSError as exc:
-            raise InfraError(f"Не удалось удалить файл состояния копии ИБ {receipt}: {exc}") from exc
-    else:
+    if admission is not None and admission.root != Path(dump):
         admission = None
+    # Any interrupted load may leave the configuration ahead of the database.
+    receipt = state_path(run_dir, platform.ib)
+    try:
+        receipt.unlink(missing_ok=True)
+    except OSError as exc:
+        raise InfraError(f"Не удалось удалить файл состояния копии ИБ {receipt}: {exc}") from exc
     result = {"action": "full" if files is None else "partial", "files": len(files or [])}
     if files is None and not platform.ibcmd_usable():
         result["loadNote"] = "полная загрузка Конфигуратором: ibcmd нет, с ним втрое быстрее"

@@ -8,6 +8,8 @@
 Восстановленный текст — `complete`, `assembled`, `resolver`, `rationale`: ошибка разбора — предупреждение
 (report.query_downgrades). Сбой команды — примечание, запросы остаются «не проверено». Ответы (и «не восстановлен»)
 кэшируются в каталоге прогона по восстановителю, редакции, текстам модулей и запросу.
+Протокол 2 принимает проверенный проектом набор вариантов целиком, 3 — матрицу по методам.
+Протоколы не смешиваются.
 Без настройки ничего не вызывается.
 """
 import hashlib
@@ -18,6 +20,7 @@ import subprocess
 from pathlib import Path
 
 from ..sources import bsl
+from . import query_cases, query_matrix
 
 VERSION = 1
 DEFAULT_TIMEOUT = 300
@@ -41,8 +44,8 @@ def argv(command):
     return command
 
 
-def _call(resolver, payload):
-    """Ответ команды: {id: (текст, обоснование)}; сбой — RuntimeError с причиной."""
+def _request(resolver, payload):
+    """JSON-ответ команды. Сбой — RuntimeError с причиной."""
     cmd = argv(resolver["command"])
     try:
         p = subprocess.run(cmd, input=json.dumps(payload, ensure_ascii=False).encode("utf-8"), capture_output=True,
@@ -55,8 +58,14 @@ def _call(resolver, payload):
         tail = p.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
         raise RuntimeError(f"код выхода {p.returncode} {tail[0]}".rstrip())
     try:
-        answer = json.loads(p.stdout.decode("utf-8"))
-        items = answer["queries"]
+        return json.loads(p.stdout.decode("utf-8"))
+    except ValueError:
+        raise RuntimeError("ответ — не JSON") from None
+
+
+def _call(resolver, payload):
+    try:
+        items = _request(resolver, payload)["queries"]
     except (ValueError, KeyError, TypeError):
         raise RuntimeError("ответ — не JSON с полем queries") from None
     out = {}
@@ -70,8 +79,33 @@ def resolve(plan, repo, read_head, cache_dir, cfg, log=print, source_root=None):
     """Восстанавливает неполные запросы плана на месте; возвращает примечания сводки."""
     resolvers = configured(cfg)
     pending = [q for q in plan.get("queries", []) if not q["complete"]]
+    if any(r.get("protocol") == 3 or "matrix" in r for r in resolvers):
+        return query_matrix.resolve(plan, pending, read_head, resolvers)
     if not resolvers or not pending:
         return []
+    strict = [r for r in resolvers if r.get("protocol", 1) != 1 or "inventorySha256" in r]
+    if strict:
+        if len(resolvers) != 1 or strict[0].get("protocol") != 2:
+            return ["для строгих пакетов нужен единственный восстановитель протокола 2"]
+        return _variants(plan, pending, read_head, strict[0], log)
+    return _legacy(plan, repo, read_head, cache_dir, resolvers, pending, log, source_root)
+
+
+def _variants(plan, pending, read_head, resolver, log):
+    try:
+        if not resolver.get("name") or not resolver.get("command"):
+            raise ValueError("name and command are required")
+        payload = query_cases.inputs(pending, resolver.get("dependencies", []), read_head)
+        count = query_cases.expand(plan, payload, _request(resolver, payload), resolver)
+    except (ValueError, TypeError, RuntimeError) as exc:
+        note = f"набор вариантов отклонён: {exc}"
+        log(note)
+        return [note]
+    log(f"динамические запросы: {len(pending)} фрагментов, {count} обязательных пакетов")
+    return []
+
+
+def _legacy(plan, repo, read_head, cache_dir, resolvers, pending, log, source_root):
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     owners = {m["path"]: m.get("owner") for m in plan.get("modules", [])}

@@ -124,6 +124,10 @@ def query_result(executor: str, q: dict, ctx: str | None, text: str | None) -> d
                 line = source + pos[0] - first
                 break
     message = pos[2] if pos else " ".join((text or "").split())[:300]
+    if q.get("variant"):
+        line = q["line"]
+        where = f", пакет {pos[0]}:{pos[1]}" if pos else ""
+        message = f"[{q['variant']}{where}] {message}"
     tt = _FOREIGN_TT.search(message)
     if tt:
         return {**result(executor, "query", entry, ctx, "skipped",

@@ -84,6 +84,11 @@ def _api():
     k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
     k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                              ctypes.c_void_p]
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
     k32.ResumeThread.argtypes = [wintypes.HANDLE]
     return k32, u32
 
@@ -156,6 +161,61 @@ class HiddenProcess:
                 raise subprocess.TimeoutExpired(self.args, timeout)
             self._finish()
         return self.returncode
+
+    def _members(self):
+        # JobObjectBasicProcessIdList. Open handles before termination: the job count
+        # may reach zero while a JVM still owns its mapped files.
+        capacity = 16
+        while True:
+            buf = ctypes.create_string_buffer(8 + capacity * ctypes.sizeof(ctypes.c_size_t))
+            if self._k32.QueryInformationJobObject(self._job, 3, buf, ctypes.sizeof(buf), None):
+                count = wintypes.DWORD.from_buffer(buf, 4).value
+                return list((ctypes.c_size_t * count).from_buffer(buf, 8))
+            if ctypes.get_last_error() != 234:  # ERROR_MORE_DATA
+                raise OSError(ctypes.get_last_error(), "JobObjectBasicProcessIdList")
+            capacity *= 2
+
+    def stop_tree(self):
+        """TerminateJobObject only requests termination. Keep the job open until its last process exits."""
+        if self.returncode is not None:
+            return
+        handles = []
+        try:
+            for pid in self._members():
+                handle = self._k32.OpenProcess(0x100000 | 0x1000, False, pid)
+                if not handle:
+                    if ctypes.get_last_error() == 87:  # already exited
+                        continue
+                    raise OSError(ctypes.get_last_error(), "OpenProcess")
+                member = wintypes.BOOL()
+                if self._k32.IsProcessInJob(handle, self._job, ctypes.byref(member)) and member.value:
+                    handles.append(handle)
+                else:
+                    self._k32.CloseHandle(handle)
+            self._terminate_tree()
+            for handle in handles:
+                if self._k32.WaitForSingleObject(handle, _INFINITE) != 0:
+                    raise OSError(ctypes.get_last_error(), "WaitForSingleObject")
+        finally:
+            for handle in handles:
+                self._k32.CloseHandle(handle)
+
+    def _terminate_tree(self):
+        if not self._k32.TerminateJobObject(self._job, 1):
+            raise OSError(ctypes.get_last_error(), "TerminateJobObject")
+        # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION: four LARGE_INTEGERs followed by four DWORDs.
+        class Accounting(ctypes.Structure):
+            _fields_ = [("times", ctypes.c_longlong * 4), ("faults", wintypes.DWORD), ("total", wintypes.DWORD),
+                        ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
+
+        accounting = Accounting()
+        while True:
+            if not self._k32.QueryInformationJobObject(self._job, 1, ctypes.byref(accounting),
+                                                       ctypes.sizeof(accounting), None):
+                raise OSError(ctypes.get_last_error(), "QueryInformationJobObject")
+            if not accounting.active:
+                break
+            time.sleep(0.02)
 
     def kill(self):
         """Завершить процесс и всех его потомков (задание целиком)."""

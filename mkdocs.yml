@@ -76,6 +76,8 @@ nav:
       - commands.md
       - configuration.md
       - checks.md
+      - Варианты динамических запросов: query-variants.md
+      - Матрица привязок к методам: query-matrix.md
       - report.md
       - findings.md
       - troubleshooting.md

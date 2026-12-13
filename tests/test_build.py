@@ -45,6 +45,22 @@ class StateTest(unittest.TestCase):
     def tearDown(self):
         rmtree_force(self.tmp)
 
+    def test_failed_update_invalidates_receipt_without_checkout(self):
+        for snapshot in (True, False):
+            with self.subTest(snapshot=snapshot):
+                build.save_state(self.run, {"commit": "old"}, self.ib)
+                platform = mock.Mock(ib=self.ib, connection=None)
+                platform.full_load.return_value = (0, 0, "")
+                platform.update_db.return_value = (1, 0, "failed")
+                with self.assertRaisesRegex(build.InfraError, "failed"):
+                    build._load(platform, self.run, self.tmp, None, None, None, {"commit": "new"},
+                                git_snapshot=snapshot)
+                self.assertIsNone(build.load_state(self.run, self.ib))
+                platform.update_db.return_value = (0, 0, "")
+                build._load(platform, self.run, self.tmp, None, None, None, {"commit": "new"},
+                            git_snapshot=snapshot)
+                self.assertEqual(build.load_state(self.run, self.ib)["commit"], "new")
+
     def test_state_next_to_ib_shared_by_run_dirs(self):
         build.save_state(self.run, {"ib": str(self.ib), "commit": "a"}, self.ib)
         self.assertTrue((self.ib / build.STATE_FILE).exists())

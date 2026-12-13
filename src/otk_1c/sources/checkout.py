@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 
+from .. import cancellation
 from . import gitdiff
 from .git_source import GitSource
 
@@ -225,7 +227,11 @@ def _portable_stamp(root, source, digest):
             parent = parent.rpartition("/")[0]
     found = set()
     pending = [root]
+    scanned = 0
     while pending:
+        if scanned % 64 == 0:
+            cancellation.checkpoint()
+        scanned += 1
         parent = pending.pop()
         for path in sorted(parent.iterdir()):
             name = path.relative_to(root).as_posix()
@@ -250,13 +256,15 @@ def _raw_matches(root, source):
     if os.name == "nt" and len(files) >= 512:
         # Bound outstanding reads and futures. A failed shard rejects the entire checkout.
         with ThreadPoolExecutor(max_workers=4) as pool:
-            jobs = [pool.submit(_match_blobs, root, files[i::4]) for i in range(4)]
+            jobs = [pool.submit(copy_context().run, _match_blobs, root, files[i::4]) for i in range(4)]
             return all(job.result() for job in jobs)
     return _match_blobs(root, files)
 
 
 def _match_blobs(root, files):
-    for name, oid in files:
+    for i, (name, oid) in enumerate(files):
+        if i % 32 == 0:
+            cancellation.checkpoint()
         with (root / name).open("rb") as stream:
             size = os.fstat(stream.fileno()).st_size
             digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)

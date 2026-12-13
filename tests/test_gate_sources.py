@@ -199,6 +199,60 @@ class TestSources(unittest.TestCase):
         self.assertEqual([m["path"] for m in plan["modules"]], ["CommonModules/М/Ext/Module.bsl"])
         self.assertTrue(any("в корне репозитория" in m for m in logs))
 
+    def _delete_source(self, *, extension=True, partial=False):
+        repo = self._repo()
+        meta = CONFIG
+        if extension:
+            meta = CONFIG.replace("<Properties>", "<Properties><Name>Снимок</Name>"
+                                  "<ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>")
+        write(repo, "src/ext/Configuration.xml", meta)
+        write(repo, "src/ext/CommonModules/М.xml", FLAGS)
+        write(repo, "src/ext/CommonModules/М/Ext/Module.bsl", BASE_MODULE)
+        run(repo, "add", "src")
+        run(repo, "commit", "-qm", "add source")
+        run(repo, "rm", "-qr", "src/ext/CommonModules" if partial else "src/ext")
+        return repo
+
+    def test_removed_extension_staged_and_revision(self):
+        repo = self._delete_source()
+        for label in ("staged", "revision"):
+            if label == "revision":
+                run(repo, "commit", "-qm", "remove source")
+                write(repo, "src/ext/Configuration.xml", CONFIG)
+            with self.subTest(label=label):
+                dest = self.tmp / label
+                cfg = config.load(repo, {})
+                cfg["environment"]["runDir"] = str(self.tmp / "runs")
+                opts = pipeline.GateOptions("HEAD" if label == "staged" else "HEAD^", source="src/ext",
+                                            staged=label == "staged", strict_ci=True)
+                with mock.patch.object(workspace, "materialize", side_effect=AssertionError("deleted source")):
+                    result = pipeline.gate_run(repo, cfg, dest, opts, log=lambda _: None)
+                self.assertEqual(result["code"], 0, result)
+                plan = json.loads((dest / "otk.json").read_bytes())
+                self.assertEqual(plan["removedExtension"]["name"], "Снимок")
+                self.assertEqual(len(plan["removedExtension"]["removedModules"]), 1)
+                self.assertTrue(plan["removedExtension"]["metadata"])
+                self.assertFalse(plan["modules"] or plan["metadata"])
+
+    def test_missing_source_is_not_an_extension_deletion(self):
+        repo = self._delete_source(extension=False)
+        run(repo, "commit", "-qm", "remove source")
+        for source in ("src/ext", "src/typo"):
+            with self.subTest(source=source), self.assertRaises(InfraError):
+                pipeline.gate_run(repo, config.load(repo, {}), self.tmp / source,
+                                  pipeline.GateOptions("HEAD^", source=source, static_only=True), log=lambda _: None)
+
+    def test_partial_extension_deletion_keeps_regular_plan(self):
+        repo = self._delete_source(partial=True)
+        run(repo, "commit", "-qm", "keep configuration")
+        cfg = config.load(repo, {})
+        dest = self.tmp / "partial"
+        dest.mkdir()
+        plan, _ = pipeline._plan_step(repo, cfg, dest, pipeline.GateOptions("HEAD^", source="src/ext"),
+                                      pipeline.checks.Gate(cfg), None, {}, lambda _: None)
+        self.assertNotIn("removedExtension", plan)
+        self.assertEqual(len(plan["removedModules"]), 1)
+
     def test_gate_detects_extension_from_planned_revision(self):
         repo = self._repo()
         extension = CONFIG.replace(

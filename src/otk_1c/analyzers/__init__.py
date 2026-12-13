@@ -218,6 +218,8 @@ def run(cfg: dict, repo: str | Path, run_dir: str | Path, plan: dict, tree_root:
         if name == "bslls":
             found, detail = result_cache.run(
                 bsl_ls.run, repo, plan, exe, run_dir, changed, read_base, read,
+                parallel_revisions=(env.get("bsllsParallelRevisions") is True and not plan.get("strictCI")
+                                    and not parallel and not env.get("ciOverlapPlatform")),
                 timeout=env.get("bsllsTimeout"), config=config,
                 batch_bytes=int(env.get("bsllsBatchMB") or bsl_ls.BATCH_BYTES // 2**20) * 2**20, lay=lay,
                 help_dir=platform_help(env), **policy_args)

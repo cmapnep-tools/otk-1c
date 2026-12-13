@@ -14,7 +14,7 @@ from typing import Callable
 
 from .. import lang
 from ..sources import bsl, contexts, layout
-from . import query_fields
+from . import output_argument, query_fields
 from .platform_api import platform_names
 
 _N = r"[A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё]*"
@@ -63,6 +63,7 @@ class Checker:
         self.ix = index
         names_ = names or platform_names()
         self.standard_forms = names_["forms"]
+        self.global_names = names_.get("globals", set())
         self.manager_prefixes = tuple(names_["managerMethods"])
         lang.dictionary(variant)              # вариант поддержан; ссылки в коде — на любом языке
         names = lang.metadata_names()
@@ -334,7 +335,26 @@ def missing_form_handlers(m):
 
 
 # правила по модулю (порядок — порядок находок) и по плану целиком; новое правило — функция и запись здесь
-RULES = (manager_refs, common_calls, strings, query_fields.check, platform_api, missing_form_handlers)
+_ROLLBACK_FALSE = re.compile(
+    r"(?im)^[ \t]*(?:Исключение|Except)\s+(?:ОтменитьТранзакцию|RollbackTransaction)\s*\(\s*\)\s*;"
+    r"\s*(?:Возврат|Return)\s+(?:Ложь|False)\s*;\s*(?:КонецПопытки|EndTry)\b"
+)
+
+
+def rollback_returns_false(m):
+    """Report the explicit rollback/false idiom that discards the exception details."""
+    text = m.parsed.sanitized
+    for match in _ROLLBACK_FALSE.finditer(text):
+        first = text.count("\n", 0, match.start()) + 1
+        last = first + match.group().count("\n")
+        line = next((n for n in range(first, last + 1) if n in m.lines), None)
+        if line is not None:
+            m.emit("rollback-returns-false", "warning", line,
+                   "После отката возвращается Ложь. Причина исключения не записана и не передана вызывающему коду.")
+
+
+RULES = (manager_refs, common_calls, strings, rollback_returns_false, output_argument.check, query_fields.check,
+         platform_api, missing_form_handlers)
 
 
 def module_locals(entry, parsed, index, read_head, lay):

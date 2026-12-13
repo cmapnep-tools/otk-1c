@@ -32,7 +32,7 @@ from ..errors import InfraError
 from ..probes.platform import CHECK_MODES
 from ..public import public_summary as public_summary
 from ..sources import bsl, contexts, gitdiff, layout
-from . import reasons, verification
+from . import query_cases, reasons, verification
 
 PROBE_FAIL = model.FAIL
 _POS = re.compile(r"\((\d+),(\d+)\)")
@@ -106,7 +106,7 @@ def platform_duplicates(plan, static_findings, results):
     queries = {q["id"]: q for q in plan.get("queries", [])}
     for r in results:
         q = queries.get(r.get("query"))
-        if r["kind"] == "query" and r["outcome"] in ("ok", "compile-error") and q:
+        if r["kind"] == "query" and r["outcome"] in ("ok", "compile-error") and q and not q.get("variant"):
             spans[q["module"]].append((q["line"], q["line"] + (q.get("text") or "").count("\n"),
                                        r if r["outcome"] == "compile-error" else None))
     dropped, own = {}, {}
@@ -381,6 +381,9 @@ def not_checked(plan, run):
     items = [{"what": "запрос", "file": f"{plan['source']}/{q['module']}", "line": q["line"],
               "reason": q.get("reason") or "текст собран с переменными частями", "needs": "ui"}
              for q in plan["queries"] if not q["complete"]]
+    items.extend(query_cases.missing(plan, run))
+    items.extend({"what": "матрица запросов", "reason": gap, "needs": None}
+                 for gap in plan.get("queryMatrixGaps", []))
     for r in (run or {}).get("results", []):
         if r["outcome"] == "skipped" and r["kind"] != "uncovered":
             items.append({"what": f"{r['kind']} [{r['executor']}/{r['context']}]",
@@ -427,6 +430,8 @@ def verdict(plan, findings, static, run, infra_errors, designer=None, missing=()
     if missing:
         return 2, "не покрыто обязательное: " + ", ".join(missing)
     if not has_input and not plan["removedModules"] and not plan["metadata"]:
+        if plan.get("removedExtension"):
+            return 0, "расширение удалено целиком, проверено по деревьям Git"
         return 0, "нечего проверять"
     return 0, "можно отправлять"
 
@@ -577,6 +582,7 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
                "uncovered": [i for i in uncovered_ if not closes_item(i)], "notes": notes, "infra": infra,
                "scenarios": scenario_counts(plan, run), "smoke": smoke_counts(plan, run), "timings": timings}
     summary["verification"] = verification.evidence(static_, run_)
+    summary["verification"].update(query_cases.evidence(plan, run_))
     if designer is not None:
         summary["designer"] = {"ran": bool(designer_.get("ran")), "modes": designer_.get("modes", []),
                                "control": designer_.get("control"), "baseline": designer_.get("baseline"),

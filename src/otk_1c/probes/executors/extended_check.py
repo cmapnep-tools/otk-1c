@@ -23,13 +23,15 @@
 """
 import json
 import re
+import sys
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from ...errors import InfraError
 from ...sources import bsl, layout, revision
-from .. import ext_evidence, ib_tools
+from .. import designer_agent, ext_evidence, ib_tools
 from ..designer_check import module_file, parse
 from ..edt import list_name
 from ..platform import CHECK_MODES, check_modes
@@ -209,9 +211,9 @@ def objects_for(config_root, units, texts, fmt=None):
         o = ib_tools.adopted_object(config_root, coll, name, tabular=True, forms=forms, fmt=fmt)
         if o:
             objects[(coll, name.lower())] = o
-    for coll, name in sorted(ib_tools.referenced_objects(texts)):
+    for (coll, name), tabular in sorted(ib_tools.referenced_dependencies(texts).items()):
         if (coll, name.lower()) not in objects:
-            o = ib_tools.adopted_object(config_root, coll, name, fmt=fmt)
+            o = ib_tools.adopted_object(config_root, coll, name, tabular=tabular, fmt=fmt)
             if o:
                 objects[(coll, name.lower())] = o
     if owners or any(a.collection == "CommonForms" for a in units):
@@ -270,9 +272,9 @@ def ib_names(source, lay, units, texts):
         if a.collection:
             full.append((a.collection, a.name, a.kind != "Module" and a.collection != "CommonForms"))
         scan = scan or a.kind != "Module" or a.collection == "CommonForms"
-    for coll, name in ib_tools.referenced_objects(texts):
+    for (coll, name), tabular in ib_tools.referenced_dependencies(texts).items():
         if add(coll, name):
-            full.append((coll, name, False))
+            full.append((coll, name, tabular))
     if scan:
         words = set(re.findall(r"[\wА-Яа-яЁё]+", "\n".join(texts)))
         for n in lay.object_names(source, "CommonAttributes"):
@@ -304,15 +306,18 @@ def _timed(key, call, *args, **kwargs):
             evidence.seconds[key] = round(time.perf_counter() - start, 3)
 
 
-def _check(platform, run_dir, props, config_root, units, side, objects=(), fmt=None, ordinary=False):
+def _check(platform, run_dir, props, config_root, units, side, objects=(), fmt=None, ordinary=False, *,
+           verify_load=False):
     """units — {путь в выгрузке: (Addr, описание общего модуля или None, текст, модуль плана)}. Возвращает словарь:
     findings [(путь или None, строка, сообщение, режим или None)] — по записи на режим; masked {путь: режимы с
     ошибкой первой стадии}; compiled {путь: контексты, в которых канарейка доказала компиляцию}. Не загрузилось или
     не проверилось — {"failed": причина}."""
     target = Path(run_dir) / f"extcheck-{side}"
+    # A previous group may still be installed. Only a fresh per-load marker counts as coverage.
+    marker = CANARY + "_" + uuid.uuid4().hex if verify_load else CANARY
     gen, maps, files, objects = {}, {}, [], list(objects)
     for rel, (a, xml, text, entry) in units.items():
-        canary = canary_code(entry)
+        canary = canary_code(entry).replace(CANARY, marker)
         if a.kind == "Module":
             flags = {f: (re.search(rf"<{f}>(\w+)</{f}>", xml) or [None, "false"])[1]
                      for f in ("Global", "ClientManagedApplication", "Server", "ExternalConnection",
@@ -352,6 +357,8 @@ def _check(platform, run_dir, props, config_root, units, side, objects=(), fmt=N
         rel = f["file"]
         msg = f["message"].split(" (Проверка:")[0].strip()
         if CANARY in msg:
+            if verify_load and (rel not in units or marker not in msg):
+                raise Failed(f"{side}: контрольная ошибка от другой загрузки {EXT}")
             if rel:                    # канарейка доказывает компиляцию только в режимах из её сообщения
                 compiled[rel] = compiled.get(rel, frozenset()) | mode_contexts(f["modes"])
             continue
@@ -399,7 +406,7 @@ def run_extension(platform, extension, entries, read_text, lay=layout.DESIGNER, 
 
 
 def run(platform, run_dir, config_root, entries, read_base, read_head, read_xml, lay=layout.DESIGNER,
-        ordinary=False, covered=None):
+        ordinary=False, covered=None, *, reuse_extension=False, agent=False):
     """entries — изменённые модули плана: общие, а в выгрузке Конфигуратора и модули управляемых форм, объектов,
     менеджеров, наборов записей. ordinary — режим обычного клиента (см. needed_ordinary). covered — необязательный
     словарь: заполняется парами «путь модуля -> контексты, в которых канарейка доказала компиляцию». Возвращает
@@ -442,15 +449,24 @@ def run(platform, run_dir, config_root, entries, read_base, read_head, read_xml,
         evidence.start(inputs, check_modes(ordinary), props, labels, run_dir)
 
     results, notes = [], []
-    for index, paths in enumerate(groups.values()):
-        suffix = f"-{index}" if len(groups) > 1 else ""
-        found, note = _check_group(
-            platform, run_dir, config_root, props, ordinary, covered, suffix,
-            {p: by_rel[p] for p in paths}, {p: head[p] for p in paths}, {p: base[p] for p in paths if p in base},
-        )
-        results.extend(found)
-        if note:
-            notes.append(note)
+    reuse = (reuse_extension and len(groups) > 1 and evidence is None
+             and not platform.via_ibcmd() and platform.ib is not None)
+    with ExitStack() as lifetime:
+        use_agent = (agent and groups and sys.platform == "win32" and evidence is None
+                     and not platform.via_ibcmd() and platform.ib is not None and not platform.connection)
+        if use_agent:
+            platform = lifetime.enter_context(designer_agent.session(platform))
+        shared = lifetime if reuse else None
+        for index, paths in enumerate(groups.values()):
+            suffix = f"-{index}" if len(groups) > 1 else ""
+            found, note = _check_group(
+                platform, run_dir, config_root, props, ordinary, covered, suffix,
+                {p: by_rel[p] for p in paths}, {p: head[p] for p in paths}, {p: base[p] for p in paths if p in base},
+                cleanup=shared, agent=bool(use_agent),
+            )
+            results.extend(found)
+            if note:
+                notes.append(note)
     if evidence and evidence.ready:
         evidence.complete = (not results and not notes and bool(covered) and bool(head)
                              and all(covered.get(e["path"]) and set(e.get("contexts") or ()) <= covered[e["path"]]
@@ -463,25 +479,39 @@ def run(platform, run_dir, config_root, entries, read_base, read_head, read_xml,
     return results, "; ".join(notes)
 
 
-def _check_group(platform, run_dir, config_root, props, ordinary, covered, suffix, by_rel, head, base):
-    """Одинаковое заимствование объектов и отдельные журналы для каждой пары проверок."""
+def _delete(platform, suffix):
+    cleanup = _timed("delete" + suffix, platform.delete_extension, EXT, label="extcheck-delete" + suffix)
+    if cleanup and cleanup[0]:
+        raise Failed(f"не удалось удалить {EXT}: {cleanup[2][-300:]}")
+
+
+def _check_group(platform, run_dir, config_root, props, ordinary, covered, suffix, by_rel, head, base, *,
+                 cleanup=None, agent=False):
+    """Каждая группа полностью заменяет состав расширения. Группы и журналы не смешиваются."""
     fmt = props["format"]
     texts = [t for _, _, t, _ in head.values()] + [t for _, _, t, _ in base.values()]
     objects = objects_for(config_root, [a for a, _ in by_rel.values()], texts, fmt)
-    try:
-        after = _check(platform, run_dir, props, config_root, head, "after" + suffix, objects, fmt, ordinary)
-        if "failed" in after:             # временное расширение не загрузилось — модули не проверены, а не «чисто»
+    with ExitStack() as local:
+        evidence = ext_evidence.active.get()
+        if cleanup is not None:
+            if suffix == "-0":
+                cleanup.callback(_delete, platform, "")
+        elif not evidence or not evidence.hit:
+            local.callback(_delete, platform, suffix)
+        after = _check(platform, run_dir, props, config_root, head, "after" + suffix, objects, fmt, ordinary,
+                       verify_load=agent or cleanup is not None)
+        if "failed" in after:
             raise Failed(after["failed"])
         if base:
-            before = _check(platform, run_dir, props, config_root, base, "before" + suffix, objects, fmt, ordinary)
+            # A newly added form has no module or form XML in the baseline extension.
+            before_objects = objects
+            if base.keys() != head.keys():
+                before_objects = objects_for(config_root, [by_rel[path][0] for path in base], texts, fmt)
+            before = _check(platform, run_dir, props, config_root, base, "before" + suffix, before_objects,
+                            fmt, ordinary,
+                            verify_load=agent or cleanup is not None)
         else:
             before = {"findings": [], "masked": {}, "compiled": {}}
-    finally:
-        evidence = ext_evidence.active.get()
-        if not evidence or not evidence.hit:
-            cleanup = _timed("delete" + suffix, platform.delete_extension, EXT, label="extcheck-delete" + suffix)
-            if cleanup and cleanup[0]:
-                raise Failed(f"не удалось удалить {EXT}: {cleanup[2][-300:]}")
     return compare(by_rel, head, base, after, before, covered)
 
 
@@ -680,7 +710,12 @@ class ExtCheck:
             ctx.platform, ctx.run_dir, root, units,
             read_base=base_text, read_head=head_text,
             read_xml=lambda e: (root / layout.DESIGNER.object_file("CommonModules", e["owner"].split(".", 1)[1]))
-            .read_bytes().decode("utf-8-sig"), lay=lay, ordinary=ordinary, covered=ctx.covered)
+            .read_bytes().decode("utf-8-sig"), lay=lay, ordinary=ordinary, covered=ctx.covered,
+            reuse_extension=(ctx.cfg.get("environment", {}).get("ciReuseExtCheckExtension") is True
+                             and plan.get("strictCI") is True
+                             and plan.get("inputMode", "revision") == "revision"),
+            agent=(ctx.cfg.get("environment", {}).get("ciDesignerAgent") is True
+                   and plan.get("strictCI") is True and plan.get("inputMode", "revision") == "revision"))
         ctx.ext_contexts = covered_contexts(ordinary)
         return res, note
 

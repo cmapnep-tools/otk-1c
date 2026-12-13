@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from ..sources import layout, workspace
-from . import bsl_ls, bsla_cache
+from . import bsl_ls, bsla_cache, process, sarif
 
 # Семантика по модели конфигурации — то, чего нет у BSL LS по частичной раскладке. Пока сверка на контрольных
 # дефектах не показала, какие из них не дают ложных, — warn (FAIL_CODES — общие с BSL LS)
@@ -46,7 +46,7 @@ _NOT_FOUND = re.compile(r"не найден[а-я]* у '([^']+)'")
 
 def rule_ids(exe):
     """Правила анализатора: `rules list` -> [id]."""
-    r = subprocess.run([str(exe), "rules", "list"], capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+    r = process.run([str(exe), "rules", "list"], timeout=120)
     return re.findall(r"^\s+(\w+)\s+\[(?:enabled|disabled)\]", r.stdout.decode("utf-8", "replace"), re.M)
 
 
@@ -199,24 +199,44 @@ def _uri_path(uri):
     return p[1:] if re.match(r"^/[A-Za-z]:/", p) else p
 
 
-def parse_sarif(report, root):
+def _result_path(uri, base, selected):
+    """Match live and replayed locations to the spelling in the plan."""
+    invalid = "SARIF: невозможно разрешить URI результата"
+    if not isinstance(uri, str):
+        raise ValueError(invalid)
+    raw = _uri_path(uri)
+    if not Path(raw).is_absolute() and not re.match(r"^[A-Za-z]:/", raw):
+        raise ValueError(invalid)
+    path = Path(os.path.normpath(raw))
+    rel = path.relative_to(base) if path.is_relative_to(base) else None
+    if rel is not None and (not selected or rel in selected):
+        return selected.get(rel, rel.as_posix())
+    if os.name == "nt":
+        # A Windows analyzer can report an 8.3 alias of the workspace or a module.
+        try:
+            path = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            raise ValueError(invalid) from None
+        if path.is_relative_to(base):
+            rel = path.relative_to(base)
+    return selected.get(rel, rel.as_posix()) if rel is not None else None
+
+
+def parse_sarif(report, root, rels=()):
     """SARIF -> {rel: [{code, message, line}]} для файлов под root."""
-    base = Path(root).resolve().as_posix().lower().rstrip("/") + "/"
+    base = Path(root).resolve()
+    selected = {Path(rel): rel for rel in rels}
+    if len(selected) != len(rels):
+        raise ValueError("SARIF: неоднозначные пути модулей")
     out = {}
     data = json.loads(Path(report).read_text(encoding="utf-8"))
-    if not isinstance(data.get("runs"), list) or not data["runs"]:
-        raise ValueError("SARIF: отсутствует результат прогона")
-    for run in data["runs"]:
+    for run in sarif.completed_runs(data):
         for r in run["results"]:
             loc = (r.get("locations") or [{}])[0].get("physicalLocation", {})
-            path = _uri_path(loc.get("artifactLocation", {}).get("uri", ""))
-            # С -w анализатор может выдавать путь относительно workspace, а не source-dir.
-            # Без подтверждённой базы такого URI нельзя засчитывать обязательную проверку.
-            if not Path(path).is_absolute() and not re.match(r"^[A-Za-z]:/", path):
-                raise ValueError(f"SARIF: невозможно разрешить URI результата: {path!r}")
-            if not path.lower().startswith(base):
+            rel = _result_path(loc.get("artifactLocation", {}).get("uri", ""), base, selected)
+            if rel is None:
                 continue
-            out.setdefault(path[len(base):], []).append(
+            out.setdefault(rel, []).append(
                 {"code": r["ruleId"], "message": r.get("message", {}).get("text", ""),
                  "line": loc.get("region", {}).get("startLine", 1) - 1})
     return out
@@ -240,19 +260,29 @@ def _analyze(exe, root, rels, cfg_path, cache, out, extension=None, parent=None,
         cmd += ["--extension", f"{extension}={root}"] + (["--configuration-root", str(parent)] if parent else [])
     else:
         cmd += ["--no-extensions", "--no-externals"]
-    env = {**os.environ, "BSL_MCP_BROKER": "0"}
     try:
-        r = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout, env=env)
+        r = process.run(cmd, timeout=timeout, overrides={"BSL_MCP_BROKER": "0"})
     except subprocess.TimeoutExpired:
         return None, f"не уложился в {timeout} с (environment.bslAnalyzerTimeout)"
     report = Path(out) / "bsl-analyzer.sarif"
     if r.returncode or not report.exists():
-        text = (r.stdout + r.stderr).decode("utf-8", "replace")
-        errors = [ln.strip() for ln in text.splitlines() if ln.startswith("Error") or " ERROR " in ln]
-        reason = f"код завершения {r.returncode}" if r.returncode else "отчёт SARIF не создан"
-        return None, "; ".join(errors[:2])[:500] or text.strip()[-300:] or reason
+        reason = "отчёт SARIF не создан"
+        if r.returncode:
+            reason = "анализатор завершился с ошибкой"
+            oom = rb"(?im)^\s*(?:memory allocation (?:of \d+ bytes )?failed|out of memory)\s*$"
+            if any(re.search(oom, stream) for stream in (r.stdout, r.stderr)):
+                reason = "нехватка памяти (memory allocation failed)"
+        log = Path(out).with_suffix(".log")
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_bytes(b"stdout:\n" + r.stdout + b"\nstderr:\n" + r.stderr)
+        except OSError:
+            detail = "локальный журнал записать не удалось"
+        else:
+            detail = f"локальный журнал {log}"
+        return None, f"{reason}, код завершения {r.returncode}. {detail}"
     try:
-        return parse_sarif(report, root), None
+        return parse_sarif(report, root, rels), None
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         return None, f"Некорректный отчёт SARIF: {exc}"
 
@@ -337,6 +367,27 @@ def _critical_profile(data, work, critical_rules):
     return critical_cfg
 
 
+def _baseline(session, modules, root, work, rels, texts, had, analyze, after):
+    if session and "before" in session.reports:
+        if had != [m["path"] for m in modules if m.get("status") != "A"]:
+            return None, "Missing baseline input for cached SARIF"
+        if had:
+            return analyze(work / "before", had, "before", after)
+    if not had:
+        return {}, None
+    owners = {tuple(r.split("/")[:2]) if r.count("/") >= 2 else tuple(r.split("/")) for r in rels}
+    mroot = mirror(root, work / "before", owners)
+    try:
+        for rel in rels:
+            if texts.get(rel) is None:
+                (mroot / rel).unlink(missing_ok=True)
+            else:
+                _write(mroot / rel, texts[rel])
+        return analyze(mroot, had, "before", after)
+    finally:
+        remove_mirror(mroot)
+
+
 def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo, lay=layout.DESIGNER,
         extension=None, parent=None, excluded=None, critical_rules=()):
     """root — дерево проверяемой редакции (каталог выгрузки), modules — изменённые модули плана, read_base /
@@ -379,8 +430,9 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
         session.prepare(repo, root, exe, modules, cfg_path, critical_rules, timeout, info)
 
     def analyze(tree, selected, side, after=None):
-        if session and session.hit:
-            return session.replay(side, tree, work / ("out-" + side), parse_sarif)
+        if session and side in session.reports:
+            return session.replay(side, tree, work / ("out-" + side),
+                                  lambda report, root: parse_sarif(report, root, selected))
         return _analyze_profiles(exe, tree, selected, cfg_path, critical_cfg, cache, work, side,
                                  extension, parent, timeout, critical_rules, after)
 
@@ -394,22 +446,12 @@ def run(exe, work_dir, cache_dir, root, modules, read_base, read_head, env, repo
             texts[m["path"]] = read_base(m.get("renamedFrom") or m["path"])
     before = {}
     if any(after.get(r) for r in rels):
-        owners = {tuple(r.split("/")[:2]) if r.count("/") >= 2 else tuple(r.split("/")) for r in rels}
-        mroot = mirror(root, work / "before", owners)
-        try:
-            for rel in rels:
-                if texts.get(rel) is None:
-                    (mroot / rel).unlink(missing_ok=True)
-                else:
-                    _write(mroot / rel, texts[rel])
-            had = [r for r in rels if texts.get(r) is not None]
-            if had:
-                before, error = analyze(mroot, had, "before", after)
-                if error:
-                    info["error"] = f"редакция «до»: {error}"
-                    return [], info
-        finally:
-            remove_mirror(mroot)
+        had = [r for r in rels if texts.get(r) is not None]
+        if session:
+            session.baseline(rels, texts, had, work / "before", info)
+        before, error = _baseline(session, modules, root, work, rels, texts, had, analyze, after)
+        if error:
+            return [], {**info, "error": f"редакция «до»: {error}"}
     hidden = protected_modules(parent or root) | protected_modules(root)
     findings, dropped = compare_findings(modules, texts, read_head, lay, before, after, hidden, critical_rules)
     info.update(checkedModules=sorted(rels), missingModules=missing)

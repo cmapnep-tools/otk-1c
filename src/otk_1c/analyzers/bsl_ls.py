@@ -17,11 +17,18 @@ import re
 import shutil
 import subprocess
 import zipfile
+from contextlib import ExitStack
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
 from .. import lang
 from ..sources import bsl, index as index_mod, layout
+from . import process
+
+# The caller may supply a per-run batch handler. The adapter also works without a cache.
+active_batches: ContextVar[Any] = ContextVar("bslls_batches", default=None)
 
 
 def diag_key(diag, lines):
@@ -235,10 +242,10 @@ def _analyze(exe, cfg_path, work, timeout):
     out.mkdir(parents=True)
     # cwd — каталог работы: BSL LS считает пути относительно текущего каталога и падает на другом диске
     try:
-        r = subprocess.run([str(exe), "analyze", "-q", "-c", str(cfg_path), "-s", "src", "-w", ".", "-r", "json",
+        r = process.run([str(exe), "analyze", "-q", "-c", str(cfg_path), "-s", "src", "-w", ".", "-r", "json",
                             "-o", "out"],
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout, cwd=str(work),
-                           env={**os.environ, "SERVER_PORT": "0"})
+                           timeout=timeout, cwd=str(work),
+                           overrides={"SERVER_PORT": "0"})
     except subprocess.TimeoutExpired:
         return None, f"не уложился в {timeout} с (environment.bsllsTimeout)"
     report = out / "bsl-json.json"
@@ -363,27 +370,50 @@ def _analyze_batches(exe, cfg_path, work, stage, batch_bytes, timeout, own):
         runs += 1
         found, error = collections.defaultdict(list), None
         verified = set()
-        for side in ("after", "before"):
-            # «до» нужна только модулям с замечаниями «после»: чистая правка — один запуск
-            side_keys = [k for k in keys if k[0] == side and (side == "after" or found[("after", stage.files[k])])]
-            if not side_keys:
-                continue
-            bdir = work / f"batch{runs}-{side}"
-            for _, rel in side_keys:
-                for f in (rel, *metadata_files(rel, stage.lay)):
-                    _link(stage.path(side, f), bdir / "src" / stage.tops[side] / f)
-            limit = timeout or max(600, int(SECONDS_PER_FILE["project" if own else "builtin"] * len(side_keys)))
-            data, error = _analyze(exe, cfg_path, bdir, limit)
-            root = (bdir / "src").resolve().as_posix()
-            if error:
-                shutil.rmtree(bdir, ignore_errors=True)
-                break
-            reported = _batch_results(data, root, side, side_keys, stage, found)
-            shutil.rmtree(bdir, ignore_errors=True)
-            if side == "after":
-                verified.update(stage.files[k] for k in reported)
-            else:
-                verified.difference_update(stage.files[k] for k in set(side_keys) - reported)
+        batches = active_batches.get()
+        with ExitStack() as cleanup:
+            def prepare(side, paths, prefix, number=runs):
+                bdir = work / f"{prefix}{number}-{side}"
+                cleanup.callback(shutil.rmtree, bdir, ignore_errors=True)
+                for _, rel in paths:
+                    for f in (rel, *metadata_files(rel, stage.lay)):
+                        _link(stage.path(side, f), bdir / "src" / stage.tops[side] / f)
+                rate = SECONDS_PER_FILE["project" if own else "builtin"]
+                return bdir, timeout or max(600, int(rate * len(paths))), paths
+
+            speculative = {}
+            if batches and batches.parallel and runs == 1 and not queue:
+                sides = {side: [k for k in keys if k[0] == side] for side in ("after", "before")}
+                if sides["before"] and len(sides["before"]) == len(sides["after"]):
+                    jobs = {s: prepare(s, paths, "probe") for s, paths in sides.items()}
+                    speculative = batches.speculate(exe, cfg_path, jobs, stage)
+
+            for side in ("after", "before"):
+                # Состав «до» всегда определяет фактический отчёт «после».
+                side_keys = [k for k in keys if k[0] == side and (side == "after" or found[("after", stage.files[k])])]
+                if not side_keys:
+                    continue
+                if speculative and jobs[side][2] == side_keys:
+                    if side == "before":
+                        batches.overlap = "used"
+                        key, result = speculative[side].result()
+                    else:
+                        key, result = speculative[side]
+                    data, error, root = batches.accept(key, result, jobs[side][0], side, side_keys, stage)
+                else:
+                    bdir, limit, _ = prepare(side, side_keys, "batch")
+                    if batches:
+                        data, error, root = batches.analyze(exe, cfg_path, bdir, limit, side, side_keys, stage)
+                    else:
+                        data, error = _analyze(exe, cfg_path, bdir, limit)
+                        root = (bdir / "src").resolve().as_posix()
+                if error:
+                    break
+                reported = _batch_results(data, root, side, side_keys, stage, found)
+                if side == "after":
+                    verified.update(stage.files[k] for k in reported)
+                else:
+                    verified.difference_update(stage.files[k] for k in set(side_keys) - reported)
         if error and "OutOfMemoryError" in error and len(batch) > 1:
             queue[:0] = [batch[::2], batch[1::2]]
         elif error:

@@ -30,6 +30,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+designer-agent = ["paramiko>=3.5,<6; sys_platform == 'win32'"]
 # внешнее соединение (COM) для проб на сервере, разбора запросов и консоли ИБ; без него серверные пробы — через YAxUnit
 com = ["pywin32>=306; sys_platform == 'win32'"]
 
@@ -81,7 +82,7 @@ warn_redundant_casts = true
 
 [[tool.mypy.overrides]]
 # pywin32 без заглушек типов; ставится необязательной зависимостью otk-1c[com]
-module = ["pythoncom", "win32com", "win32com.*"]
+module = ["pythoncom", "win32com", "win32com.*", "paramiko"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
