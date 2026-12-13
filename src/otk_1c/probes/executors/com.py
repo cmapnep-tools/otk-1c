@@ -7,6 +7,7 @@
 import re
 
 from ... import checks
+from .. import com_errors
 from ..platform import WINDOWS, com_progid
 from . import yaxunit
 from .base import PROBE_METHOD, classify, compile_position, query_result, result
@@ -19,6 +20,15 @@ class Unavailable(Exception):
     через тонкий клиент (YAxUnit). Ошибка компиляции при подключении — находка, а не это."""
 
 
+def _connector(client, progid):
+    try:
+        return client.Dispatch(progid)
+    except Exception as exc:  # noqa: BLE001 - construction may fail after a successful availability check
+        if com_errors.license_error(com_errors.description(exc)):
+            raise Unavailable(f"COM недоступен: {com_errors.LICENSE}") from None
+        raise Unavailable(com_errors.DISPATCH) from None
+
+
 def available(progid="V85.COMConnector"):
     if not WINDOWS:
         return False, "COM недоступен: только Windows"
@@ -28,15 +38,10 @@ def available(progid="V85.COMConnector"):
     except ImportError:
         return False, 'COM недоступен: нет pywin32 (pip install pywin32 или pip install "otk-1c[com]")'
     try:
-        win32com.client.Dispatch(progid)
+        _connector(win32com.client, progid)
         return True, ""
-    except Exception as e:  # noqa: BLE001 - коннектор не зарегистрирован или не грузится
-        return False, f"COM недоступен ({progid}): {e}"
-
-
-def _text(exc):
-    info = getattr(exc, "excepinfo", None)
-    return str(info[2] if info and info[2] else exc)
+    except Unavailable as e:
+        return False, str(e)
 
 
 def suitable(entry):
@@ -51,26 +56,29 @@ def run(platform, plan, modules, queries, progid="V85.COMConnector"):
 
     results = []
     platform.unlock()
-    connector = win32com.client.Dispatch(progid)
+    connector = _connector(win32com.client, progid)
     auth = f'Usr="{platform.user}";Pwd="{platform.password}";' if platform.user else ""
     try:
         target = platform.com_connection() if hasattr(platform, "com_connection") else f'File="{platform.ib}";'
         conn = connector.Connect(f'{target}{auth}')
     except pythoncom.com_error as e:
-        text = _text(e)
+        text = com_errors.description(e)
         pos = compile_position(text)
         init = re.search(r"инициализации модуля:\s*([^\s|]+)", text)
-        owner = pos[0] if pos else (init.group(1) if init else None)
         if not (pos or init):
-            raise Unavailable(f"подключение не удалось ({progid}): {' '.join(text.split())[:300]}") from None
+            raise Unavailable(f"Подключение через COM не удалось: {com_errors.reason(text)}") from None
+        owner = pos[0] if pos else init.group(1)
+        if not re.fullmatch(r"[^\W\d]\w*(?:\.[^\W\d]\w*)*", owner):
+            owner = None
+        message = ("Ошибка компиляции при подключении через COM" if pos else
+                   "Ошибка инициализации модуля при подключении через COM")
         out = [result(NAME, "session", {"path": None, "owner": owner} if owner else None, "ExternalConnection",
-                      "compile-error" if (pos or init) else "unknown", " ".join(text.split())[:500],
-                      pos[1] if pos else None)]
+                      "compile-error", message, pos[1] if pos else None)]
         out += [result(NAME, "probe", m, "ExternalConnection", "skipped", "не выполнено: COM-соединение не установлено")
                 for m in modules]
         out += [{**result(NAME, "query", {"path": q["module"], "owner": q["id"]}, "Server", "skipped",
                           "не выполнено: COM-соединение не установлено"), "query": q["id"]} for q in queries]
-        return out, f"подключение не удалось: {text[:300]}"
+        return out, message
 
     for entry in modules:
         probe = entry["probe"]
@@ -91,9 +99,12 @@ def run(platform, plan, modules, queries, progid="V85.COMConnector"):
             if PROBE_METHOD in str(e):
                 results.append(result(NAME, "probe", entry, ctx, "ok"))
             else:
-                results.append(result(NAME, "probe", entry, ctx, "skipped", f"недоступно через COM: {e}"))
+                results.append(result(NAME, "probe", entry, ctx, "skipped", "цель пробы недоступна через COM"))
         except pythoncom.com_error as e:
-            outcome, line, message = classify(_text(e), entry)
+            text = com_errors.description(e)
+            outcome, line, message = classify(text, entry)
+            if com_errors.license_error(text):
+                message = com_errors.LICENSE
             results.append(result(NAME, "probe", entry, ctx, outcome, message, line))
 
     for q in queries:
@@ -102,7 +113,11 @@ def run(platform, plan, modules, queries, progid="V85.COMConnector"):
             conn.NewObject("Запрос", q["text"]).НайтиПараметры()
             results.append({**result(NAME, "query", entry, "Server", "ok"), "query": q["id"]})
         except pythoncom.com_error as e:
-            results.append(query_result(NAME, q, "Server", _text(e)))
+            text = com_errors.description(e)
+            failure = query_result(NAME, q, "Server", text)
+            if com_errors.license_error(text):
+                failure["message"] = com_errors.LICENSE
+            results.append(failure)
     del conn
     return results, ""
 
