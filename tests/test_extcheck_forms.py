@@ -155,6 +155,27 @@ class ExtCheckFormsTest(unittest.TestCase):
                                  ordinary=extended_check.needed_ordinary(entries), covered=covered)
         return platform, res, note
 
+    def test_new_form_is_not_declared_in_baseline_owner(self):
+        for status in ("A", "M"):
+            with self.subTest(status=status):
+                entries = self.entries()
+                entries[0]["status"] = status
+                base = {OBJ_PATH: OBJ}
+                if status == "M":
+                    base[FORM_PATH] = FORM_BASE
+                head = {OBJ_PATH: OBJ, FORM_PATH: FORM_HEAD}
+                platform = FakePlatform(after=COMPILED, before=canary(OBJ_OBJ) if status == "A" else COMPILED)
+                dest = self.tmp / status
+                extended_check.run(platform, dest, self.root, entries, lambda e, b=base: b.get(e["path"]),
+                                   lambda e, h=head: h[e["path"]], lambda e: None)
+                for label in ("before", "after"):
+                    dump = dest / ("extcheck-" + label)
+                    owner = (dump / "Catalogs/Товары.xml").read_text("utf-8-sig")
+                    expected = label == "after" or status == "M"
+                    self.assertEqual("<Form>Форма</Form>" in owner, expected)
+                    self.assertEqual((dump / "Catalogs/Товары/Forms/Форма.xml").is_file(), expected)
+                    self.assertTrue((dump / OBJ_PATH).is_file())
+
     def test_extension_layout(self):
         self.run_check()
         ext = self.tmp / "run" / "extcheck-after"

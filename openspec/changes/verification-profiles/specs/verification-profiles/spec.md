@@ -134,3 +134,16 @@ and an estimated duration from comparable completed local runs before checks exe
 #### Scenario: No comparable run
 - **WHEN** there is no matching retained duration
 - **THEN** the plan shows operator observations with their conditions or reports an unknown duration
+
+### Requirement: Conditional profile timing
+The plan SHALL separate local checks from mandatory CI revisions. It SHALL present conditional elapsed-time estimates before running the checks, without predicting a cache hit as a fact.
+
+#### Scenario: Cold, warm and mixed observations
+- **WHEN** successful comparable runs contain confirmed cache hits and misses
+- **THEN** the plan reports separate medians, sample counts and observed ranges for all misses, all hits and mixed results
+- **AND** a single observation or a pair is labelled as limited evidence
+
+#### Scenario: No comparable evidence
+- **WHEN** the retained records have another execution mode, policy or workload, incomplete coverage, an unverified cache state or an unsuccessful outcome
+- **THEN** those records do not contribute to the estimates
+- **AND** missing estimates remain unknown, without substituting an aggregate across conditions

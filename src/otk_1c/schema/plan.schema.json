@@ -7,6 +7,7 @@
                "contextsAvailable", "modules", "removedModules", "metadata", "queries", "scenarios"],
   "properties": {
     "requireBslls": {"type":"boolean"},
+    "queryChecksDisabled": {"type": "boolean", "description": "Проверка запросов явно отключена в профиле строгого прогона"},
     "parentDigest": {"type":"string","pattern":"^[0-9a-f]{64}$"},
     "criticalRules": {"type":"array","uniqueItems":true,"items":{"type":"string","pattern":"^(bslls|bsla):[A-Za-z][A-Za-z0-9_]*$"}},
     "schema": {"const": "otk.plan.v1"},
@@ -44,6 +45,9 @@
       "type": "array",
       "items": {"type": "object", "required": ["id", "module", "line", "complete", "text"],
                 "properties": {"complete": {"type": "boolean", "description": "false — текст не восстановлен (<?>), не разбирается"},
+                               "variant": {"type": "string", "description": "Обязательный вариант проверенного набора пакетов"},
+                               "variantResolver": {"type": "string"},
+                               "originQueries": {"type": "array", "items": {"type": "object", "required": ["id", "line"], "properties": {"id": {"type": "string"}, "line": {"type": "integer"}}}},
                                "batchLines": {"type": "array", "description": "Начала шагов пакета [строка пакета, строка модуля]", "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1}}},
                                "assembled": {"type": "boolean", "description": "текст восстановлен подстановкой переменных частей и заглушек; ошибка разбора — предупреждение"},
                                "unchanged": {"type": "boolean", "description": "тот же текст есть в базовой версии модуля; если метаданные не менялись, ошибка разбора — предупреждение"},

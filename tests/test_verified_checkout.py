@@ -97,6 +97,21 @@ class TestCheckout(unittest.TestCase):
         self.assertEqual(observed[0], observed[1])
         return observed[0], summary
 
+    def test_staged_merge_parent_is_exact_and_rechecked(self):
+        parent = gitdiff.rev(self.repo, "HEAD")
+        other = gitdiff.git(self.repo, "commit-tree", "HEAD^{tree}", "-p", parent, "-m", "fixture").strip()
+        marker = self.repo / ".git/MERGE_HEAD"
+        self.assertFalse(pipeline._merge_parent(self.repo, other))
+        marker.write_text(other + "\n" + parent + "\n", encoding="ascii")
+        self.assertFalse(pipeline._merge_parent(self.repo, other))
+        marker.write_text(other + "\n", encoding="ascii")
+        self.assertEqual(pipeline._staged_base(self.repo, parent, other), other)
+        self.assertEqual(pipeline._staged_base(self.repo, parent, "HEAD"), parent)
+        opts = pipeline.GateOptions(base=other, staged=True)
+        self.gate(opts, lambda: marker.write_text(parent + "\n", encoding="ascii"))
+        proof = json.loads((self.run_dir / "input-check.json").read_bytes())
+        self.assertFalse(proof["valid"])
+
     def test_worktree_snapshot_reads_flagged_regular_input(self):
         for flag in ("assume-unchanged", "skip-worktree"):
             with self.subTest(flag=flag):
@@ -380,6 +395,51 @@ class TestCheckout(unittest.TestCase):
         self.gate(pipeline.GateOptions(base="HEAD", staged=True), during_run)
         self.assertFalse(gitdiff.git(self.repo, "for-each-ref", "refs/otk/active/").strip())
         self.assertFalse((self.run_dir / "history-ref").exists())
+
+    def test_parallel_revision_rejects_checkout_mutation(self):
+        run(self.repo, "commit", "-qm", "head")
+        opts = pipeline.GateOptions(base="HEAD^", strict_ci=True, exclusive_checkout=True)
+        self.cfg["checks"]["analyzers"] = "on"
+        self.cfg["environment"]["ciOverlapPlatform"] = True
+
+        def mutate():
+            write(self.src, self.module, "changed while platform is running")
+
+        _, result = self.gate(opts, mutate)
+        self.assertIn("overlap", result["timings"])
+        self.assertEqual(result["code"], 2)
+        self.assertFalse(json.loads((self.run_dir / "input-check.json").read_bytes())["valid"])
+
+    def test_gate_shares_only_index(self):
+        opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)
+        seen = []
+
+        def probe():
+            lease = workspace.verified_checkout.get()
+            self.assertIsNotNone(lease)
+            with patch.object(workspace, "_tree_entries", side_effect=AssertionError("duplicate index")):
+                first = checkout.GitSource.open(*lease.key)
+                second = checkout.GitSource.open(*lease.key)
+            self.assertIs(first.files, second.files)
+            self.assertIsNone(first.process)
+            try:
+                self.assertEqual(first.read(self.module), second.read(self.module))
+                self.assertIsNot(first.process, second.process)
+                first.close()
+                self.assertIsNotNone(second.read(self.module))
+                with self.assertRaises(TypeError):
+                    second.files[self.module] = b"bad"
+            finally:
+                first.close()
+                second.close()
+            other = checkout.GitSource.open(*lease.key[:3], self.root / "other")
+            self.assertIsNot(first.files, other.files)
+            other.close()
+            seen.append(True)
+
+        self.gate(opts, probe)
+        self.assertEqual(seen, [True])
+        self.assertIsNone(workspace.verified_checkout.get())
 
     def test_owned_repeat_reuses_root_and_stat_cache(self):
         opts = pipeline.GateOptions(base="HEAD", staged=True, exclusive_checkout=True)

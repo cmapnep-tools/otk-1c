@@ -106,6 +106,30 @@ class MirrorTest(unittest.TestCase):
 
 
 class SarifTest(unittest.TestCase):
+    def test_all_invocations_must_confirm_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "test.sarif"
+            ok = {"executionSuccessful": True}
+            for invocations in ([], [ok], [ok, ok]):
+                report.write_text(json.dumps({"runs": [{"results": []},
+                    {"results": [], "invocations": invocations}]}), "utf8")
+                self.assertEqual(bsl_analyzer.parse_sarif(report, tmp), {})
+            for invalid in (None, {}, False, "ok", [None], [True], [{}],
+                            *([ok, {"executionSuccessful": v}] for v in (False, 1, 0, None, "true"))):
+                with self.subTest(invalid=invalid):
+                    report.write_text(json.dumps({"runs": [{"results": [], "invocations": [ok]},
+                        {"results": [], "invocations": invalid}]}), "utf8")
+                    with self.assertRaisesRegex(ValueError, r"runs\[1\].invocations"):
+                        bsl_analyzer.parse_sarif(report, tmp)
+
+    def test_refusal_before_consuming_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "test.sarif"
+            report.write_text(json.dumps({"runs": [{"results": [None]},
+                {"results": [], "invocations": [{"executionSuccessful": False}]}]}), "utf8")
+            with self.assertRaisesRegex(ValueError, "executionSuccessful=false"):
+                bsl_analyzer.parse_sarif(report, tmp)
+
     def test_unresolved_uri_fails_instead_of_losing_result(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "r.sarif"
@@ -116,6 +140,32 @@ class SarifTest(unittest.TestCase):
                         encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "невозможно разрешить URI"):
                         bsl_analyzer.parse_sarif(report, Path(tmp) / "cf")
+
+    def test_result_uses_plan_spelling_and_keeps_multiplicity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cf"
+            module = root / MOD
+            module.parent.mkdir(parents=True)
+            module.touch()
+            paths = [module.as_posix(), module.as_posix().replace("/Ext/", "/./Ext/")]
+            if os.name == "nt":
+                paths.append(module.resolve().as_posix().lower())
+            results = [{"ruleId": "SelfAssign", "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": uri}}}]} for uri in paths]
+            report = Path(tmp) / "r.sarif"
+            report.write_text(json.dumps({"runs": [{"results": results}]}), "utf8")
+            found = bsl_analyzer.parse_sarif(report, root, [MOD])
+            self.assertEqual(list(found), [MOD])
+            self.assertEqual(len(found[MOD]), len(paths))
+
+    def test_unresolved_location_does_not_expose_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "r.sarif"
+            location = {"physicalLocation": {"artifactLocation": {"uri": "secret/ExampleInternalField.bsl"}}}
+            report.write_text(json.dumps({"runs": [{"results": [{"locations": [location]}]}]}), "utf8")
+            with self.assertRaisesRegex(ValueError, "невозможно разрешить URI") as error:
+                bsl_analyzer.parse_sarif(report, tmp, [MOD])
+            self.assertNotIn("ExampleInternalField", str(error.exception))
 
     def test_file_uri_preserves_absolute_path(self):
         self.assertEqual(bsl_analyzer._uri_path("file:///home/source/Module.bsl"), "/home/source/Module.bsl")
@@ -318,6 +368,27 @@ class RunTest(unittest.TestCase):
                 self.assertEqual(found, [])
                 self.assertIn("code 9", info["error"])
                 self.assertFalse(info.get("criticalChecked"))
+
+    def test_zero_exit_failed_invocation_removes_coverage_on_either_side(self):
+        def execute(cmd, **kwargs):
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.mkdir(parents=True)
+            uri = (Path(cmd[cmd.index("-s") + 1]) / MOD).resolve().as_posix()
+            result = {"ruleId": "SelfAssign", "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]}
+            failed = out.name == failure
+            run = {"results": [] if failed else [result], "invocations": [{"executionSuccessful": not failed}]}
+            (out / "bsl-analyzer.sarif").write_text(json.dumps({"runs": [run]}), "utf8")
+            return mock.Mock(returncode=0)
+
+        for failure in ("out-after", "out-before"):
+            with self.subTest(failure=failure), mock.patch.object(
+                    bsl_analyzer.process, "run", side_effect=execute), mock.patch.object(
+                    bsl_analyzer, "rule_ids", return_value=["SelfAssign"]):
+                found, info = bsl_analyzer.run("exe", self.tmp / failure, self.tmp / "cache", self.root,
+                    [{"path": MOD}], lambda _: self.base, lambda _: self.head, {}, self.tmp)
+                self.assertEqual((found, info["checkedModules"], info["missingModules"]), ([], [], [MOD]))
+                self.assertIn("executionSuccessful=false", info["error"])
+                self.assertEqual("редакция «до»" in info["error"], failure == "out-before")
 
     def test_critical_unresolved_sarif_uri_is_not_checked(self):
         def analyze(cmd, **kwargs):

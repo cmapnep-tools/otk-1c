@@ -13,7 +13,7 @@ from .platform import exe_name
 
 active: ContextVar["Evidence | None"] = ContextVar("ext_evidence", default=None)
 _ERRORS = (OSError, ValueError, TypeError, sqlite3.Error)
-_STORE = "extcheck-v1"
+_STORE = "extcheck-v2"
 
 
 def finish(summary, stale):

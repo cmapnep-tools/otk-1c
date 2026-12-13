@@ -1,8 +1,6 @@
 """Named verification for editors, pre-commit hooks and CI jobs."""
 import hashlib
 import json
-import math
-import statistics
 import time
 from pathlib import Path
 
@@ -11,6 +9,7 @@ from ..checks import BY_NAME
 from ..gate import output, pipeline, reasons, report, verification
 from ..profiles import catalog
 from ..sources import checkout, gitdiff, workspace
+from . import forecast
 from .platform_tools import select_new_inputs
 
 PHASE = {"worktree": "intermediate", "staged": "pre-commit", "revision": "ci"}
@@ -43,7 +42,7 @@ def select(policy, requested, input_kind, *, preview=False):
     return entries[required]
 
 
-def explain_plan(entry, requested, phase, advisory, kind, policy_id, plan, root, designer):
+def explain_plan(entry, requested, phase, advisory, kind, policy_id, plan, root, designer, *, cache_tools=None):
     checks = [c["id"] for c in entry["checks"]]
     counts = {key: len(plan.get(key, [])) for key in ("modules", "queries", "forms", "smoke", "scenarios", "metadata")}
     shape = [(m["path"], m.get("contexts"), [v.get("name") for v in m.get("changedMethods", [])])
@@ -51,29 +50,17 @@ def explain_plan(entry, requested, phase, advisory, kind, policy_id, plan, root,
     scope = hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
     workload = [policy_id, entry["id"], phase, kind, advisory, designer, checks, counts,
                 scope, plan.get("sourceFormat"), plan.get("parentDigest")]
-    samples = []
-    for path in root.glob("r*/profile-result.json"):
-        try:
-            record = json.loads(path.read_text("utf8"))
-            seconds = record.get("seconds") if isinstance(record, dict) else None
-            if (type(seconds) in (float, int) and math.isfinite(seconds) and seconds > 0
-                    and record.get("code") == 0 and record.get("workload") == workload):
-                samples.append(seconds)
-        except (OSError, ValueError):
-            continue
-    observations = entry["duration"]["observations"]
-    estimate = {"source": "unknown"}
-    if samples:
-        estimate = {"source": "local-runs", "samples": len(samples), "seconds": statistics.median(samples),
-                    "minSeconds": min(samples), "maxSeconds": max(samples)}
-    elif observations:
-        estimate = {"source": "profile-history", "observations": observations,
-                    "minSeconds": min(o["minSeconds"] for o in observations),
-                    "maxSeconds": max(o["maxSeconds"] for o in observations)}
+    tools = sorted(name for check in entry["checks"] if check["id"] == "analyzers"
+                   for group in check["requiresOneOf"] for name in group)
+    workload.extend([tools, plan.get("source")])
+    mode = "ci" if kind == "revision" and not advisory else "local"
+    if cache_tools is None:
+        cache_tools = tools
+    estimate = forecast.estimate(root, workload, cache_tools, mode, entry["duration"]["observations"])
+    estimate["cacheTools"] = sorted(cache_tools)
     reason = (f"Предварительная проверка по запросу {requested}" if advisory else
               f"Политика проекта required.{phase} требует {entry['id']}")
-    duration = (f"{estimate['minSeconds']:.1f}–{estimate['maxSeconds']:.1f} с ({estimate['source']})"
-                if observations or samples else "нет истории")
+    duration = forecast.describe(estimate)
     omitted = list(entry["omittedChecks"])
     executors = {"metadata": "ОТК", "platform-api": "ОТК / справка платформы",
                  "probes-server": "COM или YAxUnit", "probes-client": "YAxUnit",
@@ -110,6 +97,7 @@ def execute(repo, directory, requested, input_kind, *, base=None, designer=False
     env = cfg["environment"]
     checks = {c["id"]: c for c in entry["checks"]}
     cfg["checks"] = {key: "on" if key in checks else "off" for key in BY_NAME}
+    tools = []
     if analyzer := checks.get("analyzers"):
         tools = [name for group in analyzer["requiresOneOf"] for name in group]
         env["analyzer"] = "both" if len(tools) == 2 else tools[0]
@@ -141,12 +129,18 @@ def execute(repo, directory, requested, input_kind, *, base=None, designer=False
     run_dir = workspace.new_run(cfg, repo)
     policy_id = hashlib.sha256(json.dumps(cfg, default=str, sort_keys=True).encode()).hexdigest()
 
-    def explain(plan):
-        return explain_plan(entry, requested, phase, advisory, input_kind, policy_id, plan, run_dir.parent, designer)
-
     # Only the external runner policy can grant single-writer access to a CI checkout.
     exclusive = (input_kind == "revision" and not advisory and env.get("ciExclusiveCheckout") is True
                  and env.get("analyzer") in ("both", "bsl-analyzer") and "analyzers" in checks)
+    cache_tools = [tool for tool in tools if tool != "bsl-analyzer" or
+                   (exclusive and env.get("ciBslAnalyzerCache") is True)]
+    if "extcheck" in checks and exclusive and env.get("ciExtCheckCache") is True:
+        cache_tools.append("extcheck")
+
+    def explain(plan):
+        return explain_plan(entry, requested, phase, advisory, input_kind, policy_id, plan, run_dir.parent,
+                            designer, cache_tools=cache_tools)
+
     opts = pipeline.GateOptions(base, exclusive_checkout=exclusive, worktree=worktree, staged=staged,
                                 verify_worktree=worktree,
                                 reuse_bsla=exclusive and env.get("ciBslAnalyzerCache") is True,
@@ -155,6 +149,7 @@ def execute(repo, directory, requested, input_kind, *, base=None, designer=False
                                 static_only=advisory and static, strict_ci=not advisory, designer=designer,
                                 on_blocker=events.blocker if events else None,
                                 on_plan=events.planned if events else None,
+                                check_cancelled=events.check_cancelled if events else None,
                                 explain_profile=explain, on_static=events.static_done if events else None)
     log(f"ОТК {phase}: {entry['id']}, вход {input_kind}")
     summary = pipeline.gate_run(repo, cfg, run_dir, opts, log=log)
@@ -179,7 +174,10 @@ def execute(repo, directory, requested, input_kind, *, base=None, designer=False
     explanation = plan.get("profileExplanation")
     if explanation:
         result["profileExplanation"] = explanation
-        if result["code"] == 0 and result["status"] != "nothing":
+        result["cacheState"] = forecast.observed(cache_tools, artifact, result["planId"], run_dir)
+        evidence.update(executionMode=explanation["duration"]["mode"], cacheState=result["cacheState"])
+        if (result["code"] == 0 and result["status"] != "nothing"
+                and not any(result.get(k) for k in ("infra", "uncovered", "notChecked"))):
             evidence.update(workload=explanation["workload"], seconds=round(time.monotonic()-started, 3))
     (run_dir / "profile-result.json").write_text(json.dumps(evidence) + "\n", encoding="utf8")
     return result

@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 from functools import cache
 from pathlib import Path
 
+from . import cancellation
 from .filelock import try_lock
 
 MAX_BYTES = 64 * 1024 * 1024
@@ -39,6 +40,7 @@ def producer(directory, key, timeout):
     with lock:
         deadline = time.monotonic() + timeout
         while not try_lock(lock):
+            cancellation.checkpoint()
             if time.monotonic() >= deadline:
                 yield False
                 return

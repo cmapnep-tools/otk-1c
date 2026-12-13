@@ -1,4 +1,4 @@
-"""Reuse a complete pair of SARIF reports only in a trusted, exclusive revision gate."""
+"""Reuse independent SARIF reports only in a trusted, exclusive revision gate."""
 import hashlib
 import json
 import os
@@ -10,8 +10,9 @@ from urllib.parse import unquote
 
 from .. import local_cache
 from ..sources import gitdiff, workspace
+from . import sarif
 
-NAME = "bsla-v1"
+NAME = "bsla-v2"
 ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, sqlite3.Error, gitdiff.GitError)
 active: ContextVar["Session | None"] = ContextVar("bsla_evidence", default=None)
 
@@ -36,22 +37,25 @@ def fingerprint(repo, root, exe, modules, cfg, critical, timeout, plan):
     from .result_cache import safe_config
     if not safe_config(json.loads(settings.decode("utf-8-sig"))):
         return None
-    trees = [gitdiff.git(repo, "rev-parse", "--verify", plan[k] + "^{tree}").strip() for k in ("baseSha", "headSha")]
+    paths = [m["path"] for m in modules]
+    if len(set(paths)) != len(paths) or any(p not in admission.source.files for p in paths):
+        return None
     environment = {k: v for k, v in os.environ.items()
                    if k.startswith(("BSL_", "RAYON_", "RUST_", "LC_")) or k in ("LANG", "TZ")}
-    return _digest([NAME, local_cache.implementation(), str(root), trees, plan["source"], modules,
+    return _digest([NAME, local_cache.implementation(), str(root), plan["source"], paths,
                     str(exe.resolve()), _file(exe), _file(cfg), hashlib.sha256(settings).hexdigest(),
                     sorted(critical), timeout, environment])
 
 
 def _validate(report, paths, old_root, root):
     """Reject incomplete reports and remap only physical locations owned by this invocation."""
-    if report["version"] != "2.1.0" or len(report["runs"]) != 1:
+    runs = sarif.completed_runs(report)
+    if report["version"] != "2.1.0" or len(runs) != 1:
         raise ValueError("SARIF version or runs")
-    run = report["runs"][0]
+    run = runs[0]
     baseline = run["properties"]["baseline"]
-    if (run["tool"]["driver"]["name"] != "bsl-analyzer" or not isinstance(run["results"], list)
-            or baseline["complete"] is not True or baseline["state"] != "disabled" or run.get("invocations")):
+    if (run["tool"]["driver"]["name"] != "bsl-analyzer" or baseline["complete"] is not True
+            or baseline["state"] != "disabled"):
         raise ValueError("incomplete SARIF")
     prefix = old_root.rstrip("/") + "/"
     for item in run["results"]:
@@ -77,8 +81,9 @@ def _validate(report, paths, old_root, root):
 class Session:
     def __init__(self, plan):
         self.plan = plan
-        self.hit = self.ready = False
-        self.pending = None
+        self.ready = False
+        self.pending = {}
+        self.keys = {}
         self.reports = {}
 
     def prepare(self, repo, root, exe, modules, cfg, critical, timeout, info):
@@ -91,27 +96,39 @@ class Session:
             self.key = fingerprint(*self.inputs)
             if not self.key:
                 return
+            self.source = workspace.verified_checkout.get().source
             self.ready = True
-            info["cache"] = "miss"
-            record = local_cache.access(self.directory, self.key, name=NAME)
-            if not record or not 0 <= time.time() - record["created"] < local_cache.MAX_AGE:
+            info.update(cache="miss", cacheSides={}, cacheOrigins={})
+            self.lookup("after", self.source.oid, [m["path"] for m in modules], root, info)
+        except ERRORS:
+            return
+
+    def baseline(self, rels, texts, had, root, info):
+        if not self.ready or not had:
+            return
+        # Mirror keeps HEAD's metadata and all non-selected files, even for the baseline.
+        replaced = set(rels)
+        context = [(p, oid.decode(), p in self.source.executables)
+                   for p, oid in sorted(self.source.files.items()) if p not in replaced]
+        overlay = [(p, None if texts.get(p) is None else hashlib.sha256(
+            b"\xef\xbb\xbf" + texts[p].encode("utf8")).hexdigest()) for p in rels]
+        self.lookup("before", [context, overlay], had, root, info)
+
+    def lookup(self, side, tree, paths, root, info):
+        key = self.keys[side] = _digest([self.key, side, tree, paths])
+        info["cacheSides"][side] = "miss"
+        info["cache"] = "miss"
+        try:
+            record = local_cache.access(self.directory, key, name=NAME)
+            if (not record or not 0 <= time.time() - record["created"] < local_cache.MAX_AGE
+                    or record["key"] != key or record["paths"] != paths or record["side"] != side):
                 return
-            paths = [m["path"] for m in modules]
-            previous = [m["path"] for m in modules if m.get("status") != "A"]
-            reports = record["reports"]
-            if record["key"] != self.key or record["paths"] != paths:
-                return
-            findings = _validate(reports["after"], paths, record["root"], root.resolve().as_posix())
-            need_before = bool(findings and previous)
-            if set(reports) != ({"after", "before"} if need_before else {"after"}):
-                return
-            if need_before:
-                if record["previous"] != previous:
-                    return
-                _validate(reports["before"], previous, record["mirror"], (cfg.parent / "before").resolve().as_posix())
-            self.reports = reports
-            self.hit = True
-            info.update(cache="hit", cacheOrigin=record["origin"])
+            _validate(record["report"], paths, record["root"], root.resolve().as_posix())
+            self.reports[side] = record["report"]
+            info["cacheOrigins"][side] = record["origin"]
+            info["cacheSides"][side] = "hit"
+            if len(self.reports) == len(self.keys):
+                info["cache"] = "hit"
         except ERRORS:
             return
 
@@ -125,24 +142,24 @@ class Session:
             return None, f"SARIF cache: {exc}"
 
     def capture(self, work, root, paths, previous, info):
-        if self.hit:
-            return
         try:
-            reports = {}
             for side, rels, tree in (("after", paths, root), ("before", previous, work / "before")):
-                if rels:
-                    path = work / ("out-" + side) / "bsl-analyzer.sarif"
-                    if path.stat().st_size > local_cache.MAX_BYTES:
-                        return
-                    data = json.loads(path.read_bytes())
-                    base = tree.resolve().as_posix()
-                    _validate(data, rels, base, base)
-                    reports[side] = data
-            self.pending = json.dumps(dict(key=self.key, paths=paths, previous=previous, reports=reports,
-                                           root=root.resolve().as_posix(),
-                                           mirror=(work / "before").resolve().as_posix(),
-                                           created=time.time(), origin=work.parent.name), ensure_ascii=False).encode()
+                if not rels or side in self.reports or side not in self.keys:
+                    continue
+                path = work / ("out-" + side) / "bsl-analyzer.sarif"
+                if path.stat().st_size > local_cache.MAX_BYTES:
+                    return
+                data = json.loads(path.read_bytes())
+                base = tree.resolve().as_posix()
+                _validate(data, rels, base, base)
+                key = self.keys[side]
+                record = dict(key=key, paths=rels, side=side, report=data, root=base,
+                              created=time.time(), origin=work.parent.name)
+                self.pending[key] = json.dumps(record, ensure_ascii=False).encode()
+            if info["cache"] == "hit" and len(set(info["cacheOrigins"].values())) == 1:
+                info["cacheOrigin"] = info["cacheOrigins"]["after"]
         except ERRORS:
+            self.pending.clear()
             info["cache"] = "bypass"
 
     def changed(self):
@@ -158,7 +175,8 @@ class Session:
                 or any(summary.get(k) for k in ("infra", "notChecked", "uncovered"))):
             return
         try:
-            local_cache.access(self.directory, self.key, self.pending, name=NAME)
+            for key, payload in self.pending.items():
+                local_cache.access(self.directory, key, payload, name=NAME)
         except ERRORS:
             return
 

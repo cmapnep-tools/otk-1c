@@ -34,6 +34,9 @@
   and with `--static-only` the command is not called. Without the section no code is passed anywhere. The command
   runs without a shell (pipes and substitutions do not work), but it is still executable code from the settings:
   review a change to `[[queries.resolvers]]` in `otk.toml` in a pull request as code, before CI runs.
+- For a finite set of mandatory query texts, see [resolver protocol 2](../query-variants.md).
+  Each variant needs an individual platform result. Missing cases or results block strict CI.
+  Parser errors remain blocking errors.
 - **An error in a query that the change did not touch** (and the metadata did not change) is a warning: standard
   configurations contain a lot of universal SSL code that accesses objects that do not exist in this configuration. On
   two industry configurations there are about 2% of such queries (149 of 6,900 parsed).

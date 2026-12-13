@@ -124,6 +124,10 @@ def public_summary(summary):
         out["verification"] = {
             key: proof[key] for key in ("staticInputs", "platformApiVersion") if key in proof
         }
+        variants = proof.get("queryVariants")
+        counts = ("planned", "passed", "origins", "passedOrigins")
+        if isinstance(variants, dict) and all(type(variants.get(k)) is int and variants[k] >= 0 for k in counts):
+            out["verification"]["queryVariants"] = {k: variants[k] for k in counts}
         out["verification"]["analyzerModules"] = {
             key: count for key, count in proof.get("analyzerModules", {}).items() if key in ("bslls", "bsl-analyzer")
         }

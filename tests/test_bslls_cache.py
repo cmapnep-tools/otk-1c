@@ -50,14 +50,61 @@ class CacheTest(unittest.TestCase):
         for name in ("tool/ls.exe", "tool/app/main.jar", "tool/runtime/modules", "help/shcntx_ru.hbk"):
             (self.root / name).write_bytes(b"v1")
 
+    def test_batch_reuse_and_coverage(self):
+        from otk_1c.analyzers import bsl_ls
+        rel = "CommonModules/Sample/Ext/Module.bsl"
+        calls = []
+        old, new = {rel: "a = a;"}, {rel: "a = a;"}
+        missing = False
+
+        def analyze(exe, cfg, work, limit):
+            side = work.name.split("-")[-1]
+            calls.append(side)
+            diag = dict(code="SelfAssign", message="self", range={"start": {"line": 0}})
+            fi = dict(path=(work / "src" / side / rel).as_uri(), diagnostics=[diag, diag])
+            return {"fileinfos": [] if missing else [fi]}, None
+
+        def run():
+            with (patch.dict(os.environ, {"OTK_BSLLS_CACHE": str(self.root / "cache")}, clear=True),
+                  patch.object(result_cache.gitdiff, "git", side_effect=lambda *args: args[-1]),
+                  patch.object(bsl_ls, "_analyze", side_effect=analyze)):
+                return result_cache.run(bsl_ls.run, self.root / "repo",
+                                        dict(source="src", headSha="head", baseSha="base"),
+                                        self.root / "tool/ls.exe", self.root / str(len(calls)), [{"path": rel}],
+                                        old.get, new.get, config=self.root / "repo/settings.json",
+                                        lay=layout.DESIGNER, timeout=10, batch_bytes=100)
+
+        self.assertEqual(run()[0], [])
+        new[rel] = "b = b;"
+        found, info = run()
+        self.assertEqual(len(found), 2)
+        self.assertEqual(info["cacheSides"], {"after": "miss", "before": "hit"})
+        self.assertEqual(calls, ["after", "before", "after"])
+        old[rel] = new[rel]
+        found, info = run()
+        self.assertEqual(found, [])
+        self.assertEqual(info["cacheSides"], {"after": "hit", "before": "miss"})
+        self.assertEqual(run()[1]["cacheSides"], {"after": "hit", "before": "hit"})
+        old["Configuration.xml"] = "metadata"
+        missing = True
+        self.assertEqual(run()[1]["missingModules"], [rel])
+        missing = False
+        self.assertEqual(run()[1]["cacheSides"], {"after": "hit", "before": "miss"})
+        self.assertEqual(calls[-3:], ["before"] * 3)
+
     def test_inputs(self):
         def status(**kw):
             return invoke(self.root, **kw)[1].get("cache")
         self.assertEqual(status(), "miss")
         self.assertEqual(status(), "hit")
-        for file in ("tool/ls.exe", "tool/app/main.jar", "tool/runtime/modules", "help/shcntx_ru.hbk"):
+        for file in ("tool/ls.exe", "tool/app/main.jar", "tool/runtime/modules", "help/shcntx_ru.hbk",
+                     "help/shcntx_root.hbk", "help/shlang_ru.hbk", "help/shlang_root.hbk"):
             (self.root / file).write_bytes(b"v2")
             self.assertEqual(status(), "miss", file)
+        (self.root / "help/shlang_ru.hbk").write_bytes(b"v3")
+        self.assertEqual(status(), "miss")
+        (self.root / "help/shlang_root.hbk").unlink()
+        self.assertEqual(status(), "miss")
         self.assertEqual(status(source="b"), "miss")
         self.assertEqual(status(rules=["SelfAssign"]), "miss")
         self.assertEqual(status(modules=[{"path": "B.bsl"}]), "miss")

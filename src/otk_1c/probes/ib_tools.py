@@ -13,7 +13,7 @@ from xml.dom import minidom
 
 from .. import lang
 from ..errors import InfraError
-from ..sources import index, layout
+from ..sources import bsl, index, layout
 from .platform import platform_version
 
 EXT = "otk"
@@ -178,18 +178,48 @@ _ORDER = ["Language", "Subsystem", "StyleItem", "Style", "CommonPicture", "Sessi
 _REF = None
 
 
-def referenced_objects(texts):
-    """{(коллекция, имя)} объектов, на которые модули ссылаются через менеджеры (на любом языке)."""
+_TYPE_CALL = re.compile(r'(?<![\w.])(?:Тип|Type)\s*\(\s*(?=")', re.I)
+_ROW_TYPE = re.compile(r"(ДокументТабличнаяЧастьСтрока|DocumentTabularSectionRow|"
+                       r"СправочникТабличнаяЧастьСтрока|CatalogTabularSectionRow)\.([^\W\d]\w*)\.[^\W\d]\w*", re.I)
+
+
+_CALL_END = re.compile(r"\s*\)")
+
+
+def _row_owners(text):
+    if not _ROW_TYPE.search(text):
+        return
+    code, strings = bsl.lex(text)
+    literals = {item.start: item for item in strings}
+    for call in _TYPE_CALL.finditer(code):
+        literal = literals.get(call.end())
+        if literal is None or not _CALL_END.match(code, literal.end):
+            continue
+        row = _ROW_TYPE.fullmatch(literal.value)
+        if row:
+            collection = "Documents" if row[1].lower().startswith(("документ", "document")) else "Catalogs"
+            yield collection, row[2]
+
+
+def referenced_dependencies(texts):
+    """Map each referenced owner to whether its tabular sections are needed."""
     global _REF
     managers = lang.metadata_names()["managers"]
     if _REF is None:
         alt = "|".join(sorted(managers, key=len, reverse=True))
         _REF = re.compile(rf"(?<![\wА-Яа-яЁё.])({alt})\s*\.\s*([\wА-Яа-яЁё]+)", re.I)
-    out = set()
+    out = {}
     for text in texts:
+        for coll, name in _row_owners(text or ""):
+            out[coll, name.casefold()] = (name, True)
         for m in _REF.finditer(text or ""):
-            out.add((managers[m.group(1).lower()], m.group(2)))
-    return out
+            coll, name = managers[m.group(1).lower()], m.group(2)
+            out.setdefault((coll, name.casefold()), (name, False))
+    return {(coll, name): tabular for (coll, _), (name, tabular) in out.items()}
+
+
+def referenced_objects(texts):
+    return set(referenced_dependencies(texts))
 
 
 def _generated_types(internal_info):

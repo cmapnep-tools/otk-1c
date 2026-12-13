@@ -34,7 +34,9 @@ class TestSarifCache(unittest.TestCase):
         self.clean = False
         self.failure = None
         self.iteration = 0
-        self.admission = SimpleNamespace(root=self.root)
+        self.source = SimpleNamespace(oid="head", files={self.rel: b"blob"}, executables=set())
+        self.base = "a = 1;"
+        self.admission = SimpleNamespace(root=self.root, source=self.source)
         self.addCleanup(workspace.verified_checkout.reset, workspace.verified_checkout.set(self.admission))
         for ctx in [
             patch.dict(os.environ, OTK_BSLLS_CACHE=str(self.cache)),
@@ -69,7 +71,7 @@ class TestSarifCache(unittest.TestCase):
         token = bsla_cache.active.set(self.session)
         try:
             result = adapter.run(self.exe, self.work, self.work / "cache", self.root, self.modules,
-                                 lambda _: "a = 1;", lambda _: "a = 1;\nb = 2;", self.env, self.repo,
+                                 lambda _: self.base, lambda _: "a = 1;\nb = 2;", self.env, self.repo,
                                  critical_rules=critical, parent=parent)
             self.session.finish(summary or {"code": 0}, stale)
             return result
@@ -79,7 +81,8 @@ class TestSarifCache(unittest.TestCase):
     def test_pair_rebased_and_compared(self):
         first, info = self.gate()
         self.assertEqual(info["cache"], "miss")
-        second, info = self.gate()
+        with patch.object(adapter, "mirror", side_effect=AssertionError("unnecessary mirror")):
+            second, info = self.gate()
         self.assertEqual(info["cache"], "hit")
         self.assertEqual(self.calls, ["out-after", "out-before"])
         self.assertEqual(first, second)
@@ -96,9 +99,8 @@ class TestSarifCache(unittest.TestCase):
     def test_invalidate(self):
         self.gate()
         for change in [
-            lambda: self.plan.update(baseSha="base2"),
-            lambda: self.plan.update(headSha="head2"),
-            lambda: self.modules[0].update(reason="changed"),
+            lambda: setattr(self, "base", "a = 2;"),
+            lambda: setattr(self.source, "oid", "head2"),
             lambda: self.exe.write_bytes(b"other"),
             lambda: self.env.update(minPlatform="8.3.23"),
             lambda: self.env.update(bslAnalyzerTimeout=100),
@@ -146,13 +148,13 @@ class TestSarifCache(unittest.TestCase):
     def test_corruption_age_and_missing_side(self):
         self.gate()
         for mutation in [
-            lambda rec: rec["reports"].pop("before"),
-            lambda rec: rec["reports"]["after"]["runs"][0]["properties"]["baseline"].update(complete=False),
+            lambda rec: rec.pop("report"),
+            lambda rec: rec["report"]["runs"][0]["properties"]["baseline"].update(complete=False),
             lambda rec: rec.update(created=0),
             lambda rec: rec.update(root="unrelated"),
             lambda rec: rec.update(paths=[]),
         ]:
-            key = self.session.key
+            key = self.session.keys["after"]
             record = local_cache.access(self.cache, key, name=bsla_cache.NAME)
             mutation(record)
             local_cache.access(self.cache, key, json.dumps(record).encode(), name=bsla_cache.NAME)
@@ -162,3 +164,77 @@ class TestSarifCache(unittest.TestCase):
             db.execute("UPDATE entries SET digest='bad'")
         db.close()
         self.assertEqual(self.gate()[1]["cache"], "miss")
+
+    def test_independent_tree_and_overlay(self):
+        first, _ = self.gate()
+        self.source.oid = "edited"
+        self.source.files[self.rel] = b"other"
+        self.plan.update(headSha="edited")
+        self.modules[0].update(changedMethods=[{"lines": [1, 2]}])
+        with patch.object(adapter, "mirror", side_effect=AssertionError("cached baseline")):
+            second, info = self.gate()
+        self.assertEqual(info["cacheSides"], {"before": "hit", "after": "miss"})
+        self.assertEqual(self.calls, ["out-after", "out-before", "out-after"])
+        self.assertEqual(first, second)
+        self.base = "a = 17;"
+        self.plan.update(baseSha="other")
+        self.assertEqual(self.gate()[1]["cacheSides"], {"before": "miss", "after": "hit"})
+        self.assertEqual(self.calls[-1], "out-before")
+        self.source.oid = "metadata"
+        self.source.files["Configuration.xml"] = b"new"
+        self.assertEqual(self.gate()[1]["cacheSides"], {"before": "miss", "after": "miss"})
+
+    def test_failed_invocation_in_cache_recomputes_only_affected_side(self):
+        expected, _ = self.gate()
+        for side, other in (("before", "after"), ("after", "before")):
+            with self.subTest(side=side):
+                key = self.session.keys[side]
+                record = local_cache.access(self.cache, key, name=bsla_cache.NAME)
+                run = record["report"]["runs"][0]
+                run["invocations"] = [{"executionSuccessful": True}, {"executionSuccessful": False}]
+                local_cache.access(self.cache, key, json.dumps(record).encode(), name=bsla_cache.NAME)
+                self.calls.clear()
+                self.failure = "out-" + side
+                _, failed = self.gate(summary={"code": 2})
+                self.assertEqual((failed["checkedModules"], failed["missingModules"]), ([], [self.rel]))
+                self.assertEqual(self.calls, [self.failure])
+                self.failure = None
+                found, info = self.gate()
+                self.assertEqual(found, expected)
+                self.assertEqual(info["cacheSides"], {side: "miss", other: "hit"})
+                self.assertEqual(self.calls, ["out-" + side] * 2)
+                self.calls.clear()
+                self.assertEqual(self.gate()[1]["cache"], "hit")
+                self.assertEqual(self.calls, [])
+
+    def test_capture_rejects_invocation_failure_and_accepts_true(self):
+        self.gate()
+        work = self.work / "bsla"
+        path = work / "out-before/bsl-analyzer.sarif"
+        data = json.loads(path.read_bytes())
+        for success in (False, True):
+            data["runs"][0]["invocations"] = [{"executionSuccessful": success}]
+            path.write_text(json.dumps(data), "utf8")
+            self.session.pending.clear()
+            self.session.capture(work, self.root, [self.rel], [self.rel], {"cache": "miss"})
+            self.assertEqual(len(self.session.pending), 2 if success else 0)
+
+    def test_missing_before_recomputed_with_valid_after(self):
+        first, _ = self.gate()
+        key = self.session.keys["before"]
+        record = local_cache.access(self.cache, key, name=bsla_cache.NAME)
+        record["report"]["runs"][0]["properties"]["baseline"]["complete"] = False
+        local_cache.access(self.cache, key, json.dumps(record).encode(), name=bsla_cache.NAME)
+        second, info = self.gate()
+        self.assertEqual(first, second)
+        self.assertEqual(info["cacheSides"], {"after": "hit", "before": "miss"})
+        self.assertEqual(self.calls, ["out-after", "out-before", "out-before"])
+
+    def test_partial_failure_not_promoted(self):
+        self.gate()
+        self.source.oid = "another"
+        self.failure = "out-after"
+        self.assertIn("error", self.gate()[1])
+        self.failure = None
+        self.assertEqual(self.gate()[1]["cacheSides"], {"before": "hit", "after": "miss"})
+        self.assertEqual(self.gate()[1]["cache"], "hit")

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -15,12 +16,14 @@ from otk_1c.probes import iblock
 
 SRC = str(Path(__file__).resolve().parent.parent / "src")
 HOLDER = """
+import os
 import sys
 from pathlib import Path
 from otk_1c.probes import iblock
 iblock.acquire(Path(sys.argv[1]), 5)
-print("ready", flush=True)
-sys.stdin.read()                         # держать, пока тест не закроет stdin
+print(os.getpid(), flush=True)
+if sys.stdin.readline().strip() == "crash":
+    os._exit(17)  # без обработчиков завершения и явного снятия блокировки
 """
 
 
@@ -33,12 +36,17 @@ class IbLockTest(unittest.TestCase):
         iblock.release_all()
         rmtree_force(self.tmp)
 
-    def holder(self):
+    @contextmanager
+    def holder(self, *, crash=False):
         env = {**os.environ, "PYTHONPATH": SRC + os.pathsep + os.environ.get("PYTHONPATH", "")}
         p = subprocess.Popen([sys.executable, "-c", HOLDER, str(self.path)], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, env=env)
-        self.assertEqual(p.stdout.readline().strip(), b"ready")
-        return p
+        # На Windows процесс запуска venv может делегировать работу другому PID.
+        try:
+            yield int(p.stdout.readline())
+        finally:
+            p.communicate(input=b"crash\n" if crash else None, timeout=30)
+            self.assertEqual(p.returncode, 17 if crash else 0)
 
     def test_file_next_to_ib(self):
         self.assertEqual(self.path, (self.tmp / "ib.otk-lock").resolve())
@@ -58,26 +66,21 @@ class IbLockTest(unittest.TestCase):
         iblock.acquire(self.path, 0)
 
     def test_second_run_waits_then_busy(self):
-        p = self.holder()
-        try:
+        with self.holder() as pid:
             waits = []
             with self.assertRaises(InfraError) as e:
                 iblock.acquire(self.path, 1.5, log=waits.append)
             self.assertEqual(e.exception.code, "ib-busy")
-            self.assertIn(f"PID {p.pid}", str(e.exception))
+            self.assertIn(f"PID {pid},", str(e.exception))
             self.assertEqual(len(waits), 1)
-        finally:
-            p.stdin.close()
-            p.wait(timeout=30)
-            p.stdout.close()
+            self.assertIn(f"PID {pid},", waits[0])
         iblock.acquire(self.path, 10)    # держатель завершился — свободно
 
-    def test_killed_holder_releases(self):
-        p = self.holder()
-        p.kill()
-        p.wait(timeout=30)
-        p.stdin.close()
-        p.stdout.close()
+    def test_crashed_holder_releases(self):
+        with self.holder(crash=True):
+            with self.assertRaises(InfraError) as error:
+                iblock.acquire(self.path, 0)
+            self.assertEqual(error.exception.code, "ib-busy")
         iblock.acquire(self.path, 10)
 
 

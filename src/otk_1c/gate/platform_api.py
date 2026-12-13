@@ -168,6 +168,9 @@ class ApiChecker:
             self._cache[key] = res
         return self._cache[key]
 
+    def known_identifier(self, name):
+        return name.lower() in self.names["globals"] or self._check(name, "any")["found"]
+
     def availability(self, name, kind="method"):
         """Контексты, где имя глобального контекста доступно — по таблице фактической доступности Конфигуратора
         (contexts.availability_table; справка с компилятором расходится): множество из Server, ThinClient,

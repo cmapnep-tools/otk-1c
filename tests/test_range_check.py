@@ -49,6 +49,38 @@ class RangeTest(unittest.TestCase):
                                               else start}}}, repo=self.repo, run_profiles=self.policy)["result"]
         return json.loads(body["content"][0]["text"])
 
+    def test_output_argument(self):
+        body = 'Процедура Ф(Данные)\nДанные.Свойство("Флаг", Флаг);\nКонецПроцедуры'
+        self.put(MODULE, body)
+        result = self.call(2)
+        self.assertEqual(result["code"], 1)
+        self.assertEqual([(f["rule"], f["line"]) for f in result["findings"]], [("undeclared-output-arg", 2)])
+        self.put(MODULE, body.replace("Данные.Свойство", "Перем Флаг;\nДанные.Свойство"))
+        self.assertFalse(self.call(3)["findings"])
+
+    def test_rollback_returns_false(self):
+        body = ("Функция Ф()\nПопытка\nВозврат Истина;\nИсключение\n"
+                "ОтменитьТранзакцию();\n%sВозврат Ложь;\nКонецПопытки;\nКонецФункции")
+        for extra, expected in (("", 1), ("// Лог();\n", 1), ("Лог(ОписаниеОшибки());\n", 0)):
+            self.put(MODULE, body % extra)
+            matches = [f for f in self.call(4)["findings"] if f["rule"] == "rollback-returns-false"]
+            self.assertEqual(len(matches), expected)
+
+    def test_managed_form_binding_and_command_gap(self):
+        obj = "CommonForms/Example"
+        file = "src/cf/" + obj + "/Ext/Form/Module.bsl"
+        config = self.repo / "src/cf/Configuration.xml"
+        config.write_text(config.read_text("utf-8-sig").replace("</ChildObjects>",
+                          "<CommonForm>Example</CommonForm></ChildObjects>"), encoding="utf-8")
+        self.put("src/cf/" + obj + ".xml", "<CommonForm/>")
+        self.put("src/cf/" + obj + "/Ext/Form.xml", '<Form><Events><Event name="OnOpen">Open</Event></Events>'
+                 '<Commands><Command><Action>Run</Action></Command></Commands></Form>')
+        for name, count in (("Open", 0), ("Renamed", 1)):
+            self.put(file, f"Procedure {name}()\nEndProcedure")
+            result = self.call(1, file=file)
+            self.assertEqual(len([f for f in result["findings"] if f["rule"] == "handler"]), count)
+            self.assertIn("form-command-action", {gap["reason"] for gap in result["gaps"]})
+
     def test_whole_methods_and_locations(self):
         clean = self.call(1)
         self.assertEqual(clean["code"], 0)

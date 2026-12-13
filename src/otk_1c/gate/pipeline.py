@@ -6,12 +6,15 @@ import re
 import tempfile
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from contextvars import copy_context
 from functools import cache
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
-from .. import analyzers, checks, config, critical, model
+from .. import analyzers, cancellation, checks, config, critical, model
 from ..analyzers import bsla_cache
 from ..errors import InfraError
 from ..probes import build as build_mod, designer_check, edt, ext_evidence
@@ -102,7 +105,8 @@ def _finish_builtin_findings(findings: list, missing_parent: bool, gate: checks.
 
 
 def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_arg: str | None,
-                 gate: checks.Gate | None, index_cache_dir: Path | None, resources: ExitStack) -> dict[str, Any]:
+                 gate: checks.Gate | None, index_cache_dir: Path | None, resources: ExitStack,
+                 overlap: Callable | None = None) -> dict[str, Any]:
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     src = plan["source"]
     lay = layout.get(plan.get("sourceFormat"))
@@ -161,7 +165,8 @@ def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_a
 
     metadata = gate.enabled("metadata")
     checked: set[str] = set()
-    findings = static.run(repo, plan, ix, read_head, api, read_parent, lay, metadata=metadata, names=names,
+    findings = static.run(repo, plan, ix, read_head, api, read_parent if parent else None, lay,
+                          metadata=metadata, names=names,
                           checked=checked, on_finding=(lambda f: gate.finding(src, f))
                           if gate.on_blocker and not cfg["project"].get("extension") else None)
     if api and api.hidden_note():
@@ -171,11 +176,6 @@ def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_a
                           if metadata else ({}, []))
     findings.extend(dep_findings)
     _finish_builtin_findings(findings, cfg["project"].get("extension") and not parent, gate, src)
-    t2 = time.time()
-    an_findings, an_info = analyzers.run(cfg, repo, run_dir, plan, tree_root, parent, lay, read_head, ix, gate)
-    critical.require_coverage(plan, an_info, gate.infra)
-    findings.extend(an_findings)
-    t3 = time.time()
     known = {m["path"] for m in plan["modules"]}
     dependents = []
     for rel, lines in sorted(deps.items()):
@@ -189,22 +189,33 @@ def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_a
             "needsPlainServerProbe": False, "changedMethods": [], "removedMethods": [],
             "probe": info.probe, "uncovered": collect_mod.uncovered_of(info, plan["contextsAvailable"]),
             "dependentLines": lines})
-    result = {**model.header("static", internal=True),
-              "index": round(t1 - t0, 1), "checks": round(t2 - t1, 1), "analyzers": round(t3 - t2, 1),
-              "materialize": round(materialize_seconds, 1),
-              "analyzerInfo": an_info, "apiInfo": api_info, "findings": findings,
-              "dependents": dependents, "checked": sorted(checked),
-              **gate.take(), "plan": model.plan_id(plan)}
-    out = plan_path.with_name("static.json")
-    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out.parent, delete=False)
-    pending = Path(stream.name)
-    try:
-        with stream:
-            stream.write(json.dumps(result, ensure_ascii=False, indent=1) + "\n")
-        pending.replace(out)
-    finally:
-        pending.unlink(missing_ok=True)
-    return result
+
+    def finish() -> dict[str, Any]:
+        t2 = time.time()
+        an_findings, an_info = analyzers.run(cfg, repo, run_dir, plan, tree_root, parent, lay, read_head, ix, gate)
+        critical.require_coverage(plan, an_info, gate.infra)
+        findings.extend(an_findings)
+        t3 = time.time()
+        result = {**model.header("static", internal=True),
+                  "index": round(t1 - t0, 1), "checks": round(t2 - t1, 1), "analyzers": round(t3 - t2, 1),
+                  "materialize": round(materialize_seconds, 1),
+                  "analyzerInfo": an_info, "apiInfo": api_info, "findings": findings,
+                  "dependents": dependents, "checked": sorted(checked),
+                  **gate.take(), "plan": model.plan_id(plan)}
+        out = plan_path.with_name("static.json")
+        stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out.parent, delete=False)
+        pending = Path(stream.name)
+        try:
+            with stream:
+                stream.write(json.dumps(result, ensure_ascii=False, indent=1) + "\n")
+            pending.replace(out)
+        finally:
+            pending.unlink(missing_ok=True)
+        return result
+
+    if overlap and source:
+        return overlap(finish, {"dependents": dependents})
+    return finish()
 
 
 def smoke_forms(forms: list[dict], smoke_cfg: dict) -> list[dict]:
@@ -344,6 +355,11 @@ class GateOptions:
     on_static: Callable[[dict], None] | None = None
     reuse_bsla: bool = False
     reuse_extcheck: bool = False
+    check_cancelled: Callable[[], None] | None = None
+
+    def checkpoint(self) -> None:
+        if self.check_cancelled:
+            self.check_cancelled()
 
 
 def gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log = print) -> dict[str, Any]:
@@ -355,6 +371,8 @@ def gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model
     token = workspace.materialization_times.set([] if measure_checkout else None)
     try:
         with ExitStack() as leases:
+            leases.callback(cancellation.active.reset, cancellation.active.set(opts.check_cancelled))
+            opts.checkpoint()
             summary = _gate_run(repo, cfg, run_dir, opts, log, leases, parent)
     finally:
         # Отчёты хранят строки исходников; исходное дерево можно восстановить из headSha плана.
@@ -418,9 +436,10 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
     materials = workspace.materialization_times.get()
     prior_materialization = sum(materials or ())
     admitted = None
-    if opts.exclusive_checkout and not (opts.head_dir or opts.vendor or config.parent_dir(repo, cfg, opts.parent)):
+    if (opts.exclusive_checkout and not plan.get("removedExtension")
+            and not (opts.head_dir or opts.vendor or config.parent_dir(repo, cfg, opts.parent))):
         admitted = checkout.admit(repo, plan, run_dir, workspace.run_dir(cfg, repo) / "cache")
-    if opts.managed_checkout:
+    if opts.managed_checkout and not plan.get("removedExtension"):
         slot = leases.enter_context(managed.lease(repo, cfg))
         if admitted is None and not config.parent_dir(repo, cfg, opts.parent):
             admitted = managed.prepare(repo, plan, run_dir, slot)
@@ -445,7 +464,7 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
                 current = checkout.index_tree(repo, opts.include_new if opts.worktree else None)
                 stale |= current != gitdiff.git(repo, "rev-parse", plan["headSha"] + "^{tree}").strip()
                 if opts.staged:
-                    stale |= _optional_rev(repo, "HEAD") != _optional_rev(repo, plan["headSha"] + "^")
+                    stale |= not _staged_parents_match(repo, plan["headSha"], plan["baseSha"], opts.base)
             except (OSError, gitdiff.GitError):
                 stale = True
         if opts.exclusive_checkout or opts.managed_checkout or opts.staged or opts.verify_worktree or opts.include_new:
@@ -460,11 +479,13 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
             pending.replace(run_dir / "input-check.json")
         if stale:
             report.reject_stale_input(summary)
+        opts.checkpoint()
         output.write(summary, run_dir, Path(opts.head_dir) if opts.head_dir else repo)
         if days is not None:
             ref = history.save(repo, run_dir, plan, cfg, opts, gate.mode)
             (run_dir / "history-ref").write_text(ref + "\n", encoding="ascii")
             log(f"История ОТК — {ref}")
+        opts.checkpoint()
         bsla_cache.finish(summary, stale)
         ext_evidence.finish(summary, stale)
         return summary
@@ -480,7 +501,7 @@ def _execute_plan(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate:
     built, skip_designer = False, None       # шаг run загрузил редакцию в копию ИБ; почему designer не выполнять
     if any(plan.get(key) for key in ("modules", "queries", "scenarios", "smoke", "metadata", "removedModules")):
         built, skip_designer = _probe_step(repo, cfg, run_dir, opts, plan, plan_path, gate, timings, log)
-    if opts.designer:
+    if opts.designer and not plan.get("removedExtension"):
         t = time.time()
         if skip_designer:
             _designer_write(run_dir, {"ran": False, "modes": [], "findings": [], "notes": [skip_designer],
@@ -538,6 +559,33 @@ def _optional_rev(repo: Path, ref: str) -> str:
     return gitdiff.git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False).strip()
 
 
+def _merge_parent(repo: Path, base: str) -> bool:
+    """Only the literal, single second parent of this checkout. Never a similarly named ref."""
+    path = gitdiff.git(repo, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").strip()
+    try:
+        return Path(path).read_bytes().split() == [base.encode("ascii")]
+    except FileNotFoundError:
+        return False
+
+
+def _staged_parents_match(repo: Path, head: str, base: str, requested: str | None) -> bool:
+    parent = _optional_rev(repo, head + "^")
+    if _optional_rev(repo, "HEAD") != parent:
+        return False
+    return requested == "HEAD" or base == parent or _merge_parent(repo, base)
+
+
+def _staged_base(repo: Path, parent: str, requested: str | None) -> str:
+    if requested == "HEAD":
+        return parent or gitdiff.empty_commit(repo)
+    if parent and requested:
+        resolved = gitdiff.rev(repo, requested)
+        if resolved == parent or (requested == resolved and _merge_parent(repo, resolved)):
+            return resolved
+    raise InfraError("--staged требует базу предстоящего коммита (HEAD или SHA второго родителя слияния)",
+                     code="config-invalid")
+
+
 def _gate_head(repo: Path, opts: GateOptions, project: dict) -> str:
     if opts.staged or opts.worktree:
         parent = _optional_rev(repo, "HEAD") if opts.staged else gitdiff.rev(repo, "HEAD")
@@ -564,6 +612,8 @@ def _record_input_policy(plan: dict, opts: GateOptions) -> None:
 
 def _record_contract(plan: dict, opts: GateOptions, cfg: dict, gate: checks.Gate, parent_digest: str | None) -> None:
     env = cfg["environment"]
+    if opts.strict_ci and gate.mode["queries"] == "off" and plan.get("queries"):
+        plan["queryChecksDisabled"] = True
     if gate.mode["analyzers"] == "on" and "bslls" in analyzers.selected(env, plan["sourceFormat"])[0]:
         plan["requireBslls"] = True
     critical.record(plan, cfg)
@@ -571,6 +621,49 @@ def _record_contract(plan: dict, opts: GateOptions, cfg: dict, gate: checks.Gate
     if parent_digest:
         plan["parentDigest"] = parent_digest
         plan["verifyCheckoutInput"] = True
+
+
+def _removed_extension(repo: Path, plan: dict, explicit: bool) -> str | None:
+    """Require a real extension in the base and a completely absent path in the new Git tree."""
+    src = plan["source"]
+    if src == "." or plan.get("headDir") or not plan.get("headSha"):
+        return None
+    if plan["modules"] or any(item["status"] != "D" for item in plan["metadata"]):
+        return None
+    if not explicit and not plan["removedModules"] and not plan["metadata"]:
+        return None
+    if workspace.git_tree_path(repo, plan["headSha"], src) is not None:
+        return None
+    if gitdiff.git(repo, "ls-tree", "-z", plan["headSha"], "--", ":(literal)" + src):
+        raise InfraError(f"источник {src} заменён файлом", code="config-invalid")
+    if workspace.git_tree_path(repo, plan["baseSha"], src) != src:
+        raise InfraError(f"источник {src} отсутствует в Git-редакциях", code="config-invalid")
+    with gitdiff.Blobs(repo) as blobs:
+        def read(rel: str) -> str | None:
+            return blobs.show(plan["baseSha"], gitdiff.source_prefix(src) + rel)
+
+        lay = layout.detect_read(read)
+        props = lay.properties(read(lay.config_file)) if lay else None
+    if not props or not props.extension or not props.name:
+        raise InfraError(f"источник {src} отсутствует в новой редакции", code="config-invalid")
+    if plan["queries"]:
+        raise InfraError(f"противоречивый план удаления {src}", code="config-invalid")
+    plan["removedExtension"] = {"name": props.name, "metadata": plan["metadata"],
+                                "removedModules": plan["removedModules"]}
+    plan["metadata"], plan["removedModules"] = [], []
+    return f"Расширение {props.name} удалено целиком ({src}). Проверены деревья Git, целей в новой редакции нет."
+
+
+def _source_note(repo: Path, plan: dict, opts: GateOptions) -> str | None:
+    if opts.head_dir:
+        return None
+    if not opts.vendor:
+        deletion = _removed_extension(repo, plan, opts.source is not None)
+        if deletion:
+            return deletion
+    if not (plan["modules"] or plan["metadata"]):
+        return changes_outside(repo, plan, plan["source"])
+    return None
 
 
 def _plan_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: checks.Gate,
@@ -592,9 +685,7 @@ def _plan_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: ch
         head = _gate_head(repo, opts, project)
         if opts.staged:
             parent = _optional_rev(repo, head + "^")
-            if opts.base != "HEAD" and (not parent or gitdiff.rev(repo, opts.base) != parent):
-                raise InfraError("--staged требует базу предстоящего коммита (--base HEAD)", code="config-invalid")
-            opts = dataclasses.replace(opts, base=parent or gitdiff.empty_commit(repo))
+            opts = dataclasses.replace(opts, base=_staged_base(repo, parent, opts.base))
         if history_leases is not None:
             head = gitdiff.rev(repo, head)
             opts = dataclasses.replace(opts, base=gitdiff.rev(repo, opts.base))
@@ -615,11 +706,10 @@ def _plan_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, gate: ch
     if untracked:
         notes.append(f"неотслеживаемые файлы не проверяются (git add): {', '.join(untracked[:5])}"
                      + (" …" if len(untracked) > 5 else ""))
-    if not opts.head_dir:
-        outside = None if plan["modules"] or plan["metadata"] else changes_outside(repo, plan, plan["source"])
-        if outside:
-            notes.append(outside)
-            log(outside)
+    note = _source_note(repo, plan, opts)
+    if note:
+        notes.append(note)
+        log(note)
     if vendor_prep:
         plan["vendor"] = vendor_prep["info"]
         notes += vendor_prep["notes"]
@@ -668,16 +758,97 @@ def _probe_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, plan: d
                 gate: checks.Gate, timings: dict[str, float], log: model.Log) -> tuple[bool, str | None]:
     """Статика и пробы в копии ИБ; пробы не выполняются — решения и примечания всё равно пишутся в run.json.
     Возвращает (редакция загружена в копию ИБ, почему проверку Конфигуратором не выполнять или None)."""
+    index_dir = workspace.run_dir(cfg, repo) / "cache" / "metadata"
+    started = time.perf_counter()
+    platform_result = None
+
+    def completed(result: dict) -> None:
+        timings["static"] = round(time.perf_counter() - started, 1)
+        if opts.on_static:
+            opts.on_static(result)
+        errors = sum(f["severity"] == "error" for f in result["findings"])
+        log(f"статика: ошибок {errors} ({timings['static']} c)")
+
+    def overlap(finish: Callable, targets: dict) -> dict:
+        nonlocal platform_result
+        opts.checkpoint()
+
+        def platform(other: checks.Gate) -> tuple[bool, str | None]:
+            # runner only consumes dependents. Never publish an intermediate static.json.
+            return _platform_step(repo, cfg, run_dir, opts, plan, other, timings, log, targets)
+
+        result, platform_result = _concurrent_steps(cfg, gate, finish, completed, platform, timings)
+        return result
+
+    if _allow_overlap(opts, cfg, plan, gate):
+        with ExitStack() as resources:
+            static_res = _static_step(repo, cfg, run_dir, plan_path, opts.parent, gate, index_dir, resources, overlap)
+        if platform_result is not None:
+            return platform_result
+    else:
+        static_res = static_step(repo, cfg, run_dir, plan_path, opts.parent, gate, index_cache_dir=index_dir)
+    completed(static_res)
+    return _platform_step(repo, cfg, run_dir, opts, plan, gate, timings, log, static_res)
+
+
+def _allow_overlap(opts: GateOptions, cfg: dict, plan: dict, gate: checks.Gate) -> bool:
     env = cfg["environment"]
-    t = time.time()
-    static_res = static_step(repo, cfg, run_dir, plan_path, opts.parent, gate,
-                             index_cache_dir=workspace.run_dir(cfg, repo) / "cache" / "metadata")
-    timings["static"] = round(time.time() - t, 1)
-    if opts.on_static:
-        opts.on_static(static_res)
-    static_fail = any(f["severity"] == "error" for f in static_res["findings"])
-    log(f"статика: ошибок {sum(1 for f in static_res['findings'] if f['severity'] == 'error')} "
-        f"({timings['static']} c)")
+    return (env.get("ciOverlapPlatform") is True and opts.strict_ci and opts.exclusive_checkout
+            and not (opts.fast or opts.static_only or opts.vendor or opts.managed_checkout or opts.worktree
+                     or opts.staged or opts.parent or opts.head_dir or opts.base_dir or env.get("connection"))
+            and bool(env.get("ib")) and gate.enabled("analyzers") and plan.get("inputMode") == "revision"
+            and plan.get("sourceFormat") == "designer-xml" and not plan.get("scenarioExtensions")
+            and not cfg["project"].get("extension") and not plan.get("parentDigest")
+            and any(m.get("reason") == "changed" for m in plan["modules"])
+            and isinstance(workspace.verified_checkout.get(), checkout.Admission))
+
+
+def _concurrent_steps(cfg: dict, gate: checks.Gate, finish: Callable, completed: Callable,
+                      platform: Callable, timings: dict[str, float]) -> tuple[dict, tuple[bool, str | None]]:
+    """The caller retains the database thread. Only the analyzer owns the static Git reader."""
+    other = checks.Gate(cfg)
+    other.mode = gate.mode.copy()
+    other.blocked = gate.blocked.copy()
+    original = gate.on_blocker
+    lock = Lock()
+    delivered = False
+
+    def announce(message: str) -> None:
+        nonlocal delivered
+        with lock:
+            if original and not delivered:
+                delivered = True
+                original(message)
+
+    if original:
+        other.on_blocker = gate.on_blocker = announce
+    spans = {}
+
+    def analyze() -> dict:
+        spans["start"] = time.perf_counter()
+        result = finish()
+        spans["end"] = time.perf_counter()
+        completed(result)
+        return result
+
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="otk-static") as pool:
+            future = pool.submit(copy_context().run, analyze)
+            begin = time.perf_counter()
+            status = platform(other)
+            end = time.perf_counter()
+            result = future.result()
+        timings["overlap"] = round(max(0.0, min(end, spans["end"]) - max(begin, spans["start"])), 3)
+        return result, status
+    finally:
+        gate.on_blocker = None if delivered else original
+
+
+def _platform_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, plan: dict,
+                   gate: checks.Gate, timings: dict[str, float], log: model.Log,
+                   static_res: dict) -> tuple[bool, str | None]:
+    env = cfg["environment"]
+    static_fail = opts.fast and any(f["severity"] == "error" for f in static_res["findings"])
 
     def not_run(lack: str | None = None) -> None:
         """Пробы не выполнялись: решение по каждой — «нет ИБ» или lack (недостающая зависимость)."""

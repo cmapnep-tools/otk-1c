@@ -6,6 +6,8 @@ import stat
 import struct
 from ctypes import wintypes as w
 
+from .. import cancellation
+
 # WinDLL объявлен только для Windows, а mypy проверяет модуль и на других платформах:
 # сам модуль импортируется лишь при os.name == "nt".
 _windll = vars(c)["WinDLL"]
@@ -69,7 +71,11 @@ def _scan(root, source, volume):
             parent = parent.rpartition("/")[0]
     remaining = set(source.files)
     pending = [(str(root), "")]
+    scanned = 0
     while pending:
+        if scanned % 64 == 0:
+            cancellation.checkpoint()
+        scanned += 1
         path, prefix = pending.pop()
         with os.scandir(path) as listing:
             entries = sorted(listing, key=lambda e: e.name)

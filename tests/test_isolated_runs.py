@@ -228,8 +228,7 @@ class BusyGateTest(unittest.TestCase):
     holder = test_iblock.IbLockTest.holder
 
     def test_busy_gate_writes_own_infra_summary(self):
-        holder = self.holder()
-        try:
+        with self.holder():
             fixture = IsolatedRunsTest()
             fixture.setUp()
             try:
@@ -250,7 +249,3 @@ class BusyGateTest(unittest.TestCase):
                 self.assertTrue((directory / ".completed").is_file())
             finally:
                 fixture.tearDown()
-        finally:
-            holder.stdin.close()
-            holder.wait(timeout=10)
-            holder.stdout.close()

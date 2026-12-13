@@ -2,7 +2,9 @@ import os
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 
+from .. import cancellation
 from . import gitdiff, layout, workspace
 
 
@@ -22,6 +24,18 @@ class GitSource:
         oid = gitdiff.git(repo, "rev-parse", "--verify", "-q", ref, check=False).strip()
         if not oid or gitdiff.git(repo, "cat-file", "-t", oid).strip() != "tree":
             return None
+        # A lease covers just this run. Share metadata, never the cat-file stream.
+        admission = workspace.verified_checkout.get()
+        if admission is not None and admission.key == (repo, sha, source, run_dir):
+            shared = getattr(admission, "source", None)
+            if isinstance(shared, cls) and shared.repo == repo and shared.oid == oid:
+                reader = cls.__new__(cls)
+                reader.repo, reader.oid = repo, oid
+                reader.files, reader.folded = shared.files, shared.folded
+                reader.executables = shared.executables
+                reader.process = None
+                reader._reads = 0
+                return reader
         entries = workspace._tree_entries(["git", "--no-replace-objects", "-C", str(repo)], oid, [])
         if any(kind not in (b"blob", b"tree") or mode == b"120000" for _, mode, kind, _ in entries):
             return None
@@ -37,7 +51,7 @@ class GitSource:
             if kind == b"blob":
                 files[name] = blob
         result = cls(repo, oid, files)
-        result.executables = {name for name, mode, _, _ in entries if mode == b"100755"}
+        result.executables = frozenset(name for name, mode, _, _ in entries if mode == b"100755")
         return result
 
     def __init__(self, repo, oid, files):
@@ -46,7 +60,10 @@ class GitSource:
         if os.name == "nt":
             for name in files:
                 self.folded.setdefault(name.casefold(), []).append(name)
+        self.files = MappingProxyType(files)
+        self.folded = MappingProxyType({k: tuple(v) for k, v in self.folded.items()})
         self.process = None
+        self._reads = 0
 
     def modules(self):
         for name in self.files:
@@ -54,6 +71,9 @@ class GitSource:
                 yield name, self.read(name)
 
     def read(self, rel):
+        if self._reads % 64 == 0:
+            cancellation.checkpoint()
+        self._reads += 1
         path = Path(rel)
         if path.anchor or ".." in path.parts:
             raise gitdiff.GitError(f"invalid revision path: {rel}")

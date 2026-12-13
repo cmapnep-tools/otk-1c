@@ -230,7 +230,9 @@ def play(name):
             return "установлены"
 
         def fake_extcheck(platform, run_dir, config_root, entries, read_base, read_head, read_xml, lay=None,
-                          ordinary=False, covered=None):
+                          ordinary=False, covered=None, *, reuse_extension=False, agent=False):
+            if reuse_extension or agent:
+                raise AssertionError("Experimental extCheck modes must be disabled in the default profile")
             calls.append(["extcheck.run", [e["path"] for e in entries],
                           [[read_base(e), read_head(e), read_xml(e)] for e in entries], ordinary])
             if covered is not None:       # по умолчанию канарейка во всех режимах; coverage — частичное покрытие

@@ -184,6 +184,14 @@ class TestAdoptedObjects(unittest.TestCase):
                                          "Х = Объект.Справочники.Нет;"])
         self.assertEqual(refs, {("Catalogs", "Товары"), ("Enums", "Пол")})
 
+    def test_tabular_row_dependencies(self):
+        code = ['Документы.ПРИМЕР.ПустаяСсылка();', 'Тип("ДокументТабличнаяЧастьСтрока.Пример.Получатели")',
+                'Type("CatalogTabularSectionRow.Items.Lines")', '// Type("DocumentTabularSectionRow.No.Table")',
+                'Type("DocumentTabularSectionRow.Other.Table" + suffix)',
+                'text = "Type(""DocumentTabularSectionRow.X.Y"")"']
+        expected = {("Documents", "Пример"): True, ("Catalogs", "Items"): True}
+        self.assertEqual(ib_tools.referenced_dependencies(code), expected)
+
     def test_catalog(self):
         o = ib_tools.adopted_object(self.root, "Catalogs", "товары")       # регистр имени — как в коде
         self.assertEqual((o["tag"], o["name"], o["collection"]), ("Catalog", "Товары", "Catalogs"))

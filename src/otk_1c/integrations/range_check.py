@@ -13,7 +13,8 @@ from ..profiles import catalog
 from ..sources import bsl, index, layout
 from .profile_run import policy_root
 
-RULES = ("metadata-ref", "manager-method", "common-method", "form-name", "query-field")
+RULES = ("metadata-ref", "manager-method", "common-method", "form-name", "query-field",
+         "undeclared-output-arg", "rollback-returns-false")
 LIMITS = ["Синтаксис и компиляция BSL, вызовы без имени общего модуля и доступность API по контекстам.",
           "Составные запросы, разыменования, вычисляемые строки и типы значений во время исполнения.",
           "Обработчики и зависимости вне выбранных методов, внешние анализаторы и исполнение на платформе."]
@@ -145,7 +146,7 @@ def inspect_module(inputs, cfg_project, rel, start, end):
     if addr.kind == "FormModule":
         form = lay.form_files(addr.collection, addr.name, addr.sub)[1]
         if inputs.read(form) is None:
-            raise ValueError("Нет описания формы для проверки её контекста")
+            raise ValueError("Нет XML-содержимого формы. Для обычной формы в Form.bin нужна проверка платформой.")
         entry["loadWith"] = [form]
     findings = []
 
@@ -156,10 +157,25 @@ def inspect_module(inputs, cfg_project, rel, start, end):
     ctx = static.ModuleContext(entry, parsed, lines, parsed.sanitized.split("\n"),
                                static.module_locals(entry, parsed, ix, inputs.read, lay), emit, ix, checker,
                                inputs.read, lay)
-    for check in (static.manager_refs, static.common_calls, static.strings):
+    for check in (static.manager_refs, static.common_calls, static.strings,
+                  static.rollback_returns_false, static.output_argument.check):
         check(ctx)
     query_results = query_fields.check(ctx)
     gaps = unresolved(ctx, query_results)
+    rules = list(RULES)
+    if addr.kind == "FormModule" and lay is layout.DESIGNER:
+        # XML bindings belong to the form as a whole. A missing procedure has no BSL line.
+        rules.append("handler")
+        declared = {method.name.casefold() for method in parsed.methods}
+        xml = ET.fromstring(inputs.read(form))
+        handlers = {(event.text or "").strip() for event in xml.iterfind(".//{*}Events/{*}Event")}
+        if any((action.text or "").strip() for action in xml.iterfind(".//{*}Command/{*}Action")):
+            gaps.append({"reason": "form-command-action", "source": form, "line": 1})
+        for handler in sorted(handlers - {""}):
+            if handler.casefold() not in declared:
+                findings.append({"rule": "handler", "severity": "error", "line": 1, "inRange": False,
+                                 "source": form, "message": f"Обработчик из {form} не найден в модуле: {handler}"})
+
     findings.sort(key=lambda f: (f["severity"] != "error", not f["inRange"], f["line"]))
     errors = any(f["severity"] == "error" for f in findings)
     return {"code": 1 if errors else 2 if gaps else 0, "status": "findings" if errors else "partial" if gaps else "ok",
@@ -167,7 +183,7 @@ def inspect_module(inputs, cfg_project, rel, start, end):
             "timingsMs": {"module": round((parsed_at-started)*1000, 2),
                           "catalog": round((indexed_at-parsed_at)*1000, 2),
                           "rulesAndDependencies": round((time.perf_counter()-indexed_at)*1000, 2)},
-            "queryFields": query_results, "checkedLines": len(lines), "moduleKind": entry["kind"], "rules": list(RULES),
+            "queryFields": query_results, "checkedLines": len(lines), "moduleKind": entry["kind"], "rules": rules,
             "findings": findings[:100], "findingCount": len(findings), "gaps": gaps[:100], "gapCount": len(gaps)}
 
 
