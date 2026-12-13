@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+from functools import cache
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
@@ -41,11 +42,13 @@ class GitSource:
             return None
         if os.name == "nt":
             workspace._reject_windows_path_collisions(entries, None)
+        # Cache only exact components for this tree, never paths across runs.
+        reserved = cache(workspace._reserved_windows_name)
         files = {}
         for name, _, kind, blob in entries:
             path = Path(name)
             if path.anchor or path.as_posix() != name or ".." in path.parts or (
-                os.name == "nt" and any(workspace._reserved_windows_name(p) for p in path.parts)
+                os.name == "nt" and any(reserved(p) for p in path.parts)
             ):
                 return None
             if kind == b"blob":

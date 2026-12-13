@@ -407,6 +407,29 @@ def _ext_evidence(opts: GateOptions, admitted: workspace.Admission | None) -> ex
     return None
 
 
+def _verify_inputs(repo: Path, opts: GateOptions, plan: dict, admitted: workspace.Admission | None,
+                   session: bsla_cache.Session | None, parent_check: Callable[[], bool] | None,
+                   verification: dict[str, Any]) -> bool:
+    stale = False
+    if admitted is not None:
+        with checkout.phase(verification, "finalStamp"):
+            stale = not admitted.stable()
+        verification["finalStampValid"] = not stale
+    stale |= session is not None and session.changed()
+    stale |= parent_check is not None and not parent_check()
+    verify_worktree = opts.verify_worktree or opts.managed_checkout or opts.exclusive_checkout or opts.include_new
+    if opts.staged or (opts.worktree and verify_worktree):
+        try:
+            with checkout.phase(verification, "finalIndex"):
+                current = checkout.index_tree(repo, opts.include_new if opts.worktree else None)
+                stale |= current != gitdiff.git(repo, "rev-parse", plan["headSha"] + "^{tree}").strip()
+                if opts.staged:
+                    stale |= not _staged_parents_match(repo, plan["headSha"], plan["baseSha"], opts.base)
+        except (OSError, gitdiff.GitError):
+            stale = True
+    return stale
+
+
 def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: model.Log,
               leases: ExitStack, parent: Path | None) -> dict[str, Any]:
     if opts.strict_ci and opts.static_only:
@@ -435,10 +458,13 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
     start = time.perf_counter()
     materials = workspace.materialization_times.get()
     prior_materialization = sum(materials or ())
+    verification: dict[str, Any] = {}
     admitted = None
     if (opts.exclusive_checkout and not plan.get("removedExtension")
             and not (opts.head_dir or opts.vendor or config.parent_dir(repo, cfg, opts.parent))):
-        admitted = checkout.admit(repo, plan, run_dir, workspace.run_dir(cfg, repo) / "cache")
+        admitted = checkout.admit(repo, plan, run_dir, workspace.run_dir(cfg, repo) / "cache",
+                                  details=verification)
+        log(f"checkout: {verification['signature']}, {verification['result']}, {verification.get('seconds', {})}")
     if opts.managed_checkout and not plan.get("removedExtension"):
         slot = leases.enter_context(managed.lease(repo, cfg))
         if admitted is None and not config.parent_dir(repo, cfg, opts.parent):
@@ -455,20 +481,11 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
     try:
         summary = _execute_plan(repo, cfg, run_dir, opts, gate, timings, plan, plan_path, vendor_prep, log)
         start = time.perf_counter()
-        stale = bool(admitted and not admitted.stable())
-        stale |= session is not None and session.changed()
-        stale |= parent_check is not None and not parent_check()
-        verify_worktree = opts.verify_worktree or opts.managed_checkout or opts.exclusive_checkout or opts.include_new
-        if opts.staged or (opts.worktree and verify_worktree):
-            try:
-                current = checkout.index_tree(repo, opts.include_new if opts.worktree else None)
-                stale |= current != gitdiff.git(repo, "rev-parse", plan["headSha"] + "^{tree}").strip()
-                if opts.staged:
-                    stale |= not _staged_parents_match(repo, plan["headSha"], plan["baseSha"], opts.base)
-            except (OSError, gitdiff.GitError):
-                stale = True
+        stale = _verify_inputs(repo, opts, plan, admitted, session, parent_check, verification)
         if opts.exclusive_checkout or opts.managed_checkout or opts.staged or opts.verify_worktree or opts.include_new:
             summary["timings"]["checkout.final"] = round(time.perf_counter() - start, 3)
+        if verification:
+            summary["checkoutVerification"] = verification
         materializations = workspace.materialization_times.get()
         if materializations is not None:
             summary["timings"]["checkout.materialize"] = round(sum(materializations), 3)

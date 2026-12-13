@@ -283,9 +283,10 @@ def _reject_windows_path_collisions(entries, root):
     has_existing = root is not None and any(root.iterdir())
     for name, *_ in entries:
         parts = PurePosixPath(name).parts
+        folded_parts = tuple(part.casefold() for part in parts)
         for end in range(1, len(parts) + 1):
             exact = parts[:end]
-            folded = tuple(part.casefold() for part in exact)
+            folded = folded_parts[:end]
             candidates = seen.setdefault(folded, {})
             if exact not in candidates:
                 for previous in candidates:
