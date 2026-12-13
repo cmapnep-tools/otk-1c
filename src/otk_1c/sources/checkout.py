@@ -2,12 +2,15 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import copy_context
 from pathlib import Path
 
@@ -290,41 +293,84 @@ class Admission:
             return False
 
 
-def admit(repo, plan, run_dir, cache_dir):
+@contextmanager
+def phase(details, name):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        details.setdefault("seconds", {})[name] = round(time.perf_counter() - start, 6)
+
+
+def signature_reason(cached, oid, stamp):
+    if cached is None:
+        return "missing"
+    if not re.fullmatch(rb"(?:[a-f0-9]{40}|[a-f0-9]{64}) [a-f0-9]{64}", cached):
+        return "invalid"
+    old_tree, old_stamp = cached.split(b" ")
+    if old_tree != oid.encode():
+        return "tree-and-stamp-changed" if old_stamp != stamp.encode() else "tree-changed"
+    return "stamp-changed" if old_stamp != stamp.encode() else "hit"
+
+
+def admit(repo, plan, run_dir, cache_dir, *, details=None):
+    info = {} if details is None else details
+    info["signature"] = "unchecked"
+
+    def reject(reason):
+        info["result"] = reason
+        return None
+
     src = plan["source"]
     if src == "." or plan.get("sourceFormat") != "designer-xml" or plan.get("scenarioExtensions"):
-        return None
+        return reject("unsupported-plan")
     root = repo / src
     if not root.is_relative_to(repo):
-        return None
+        return reject("unsafe-source")
     try:
         if run_dir.resolve().is_relative_to(repo.resolve()):
-            return None
-        source = GitSource.open(repo, plan["headSha"], src, run_dir)
+            return reject("run-inside-repo")
+        with phase(info, "gitTree"):
+            source = GitSource.open(repo, plan["headSha"], src, run_dir)
         if source is None:
-            return None
-        stamp = _stamp(root, source, repo, initial=True)
+            return reject("tree-unavailable")
+        info["files"] = len(source.files)
+        with phase(info, "initialStamp"):
+            stamp = _stamp(root, source, repo, initial=True)
         if stamp is None:
-            return None
+            return reject("unverified-layout")
         marker = cache_dir / "checkout-signature-v1"
-        if marker.resolve().is_relative_to(repo.resolve()):
-            return None
-        signature = f"{source.oid} {stamp}"
-        cached = marker.read_bytes() if marker.is_file() else b""
-        admitted = Admission(repo, plan["headSha"], src, run_dir, source, stamp)
-        if cached != signature.encode():
-            if not _raw_matches(root, source) or not admitted.stable():
-                return None
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as pending:
-                pending.write(signature.encode())
+        with phase(info, "readSignature"):
+            if marker.resolve().is_relative_to(repo.resolve()):
+                return reject("cache-inside-repo")
+            signature = f"{source.oid} {stamp}".encode()
             try:
-                os.replace(pending.name, marker)
-            finally:
-                Path(pending.name).unlink(missing_ok=True)
+                with marker.open("rb") as stream:
+                    cached = stream.read(130)  # longest valid record plus one byte
+            except FileNotFoundError:
+                cached = None
+            info["signature"] = signature_reason(cached, source.oid, stamp)
+        admitted = Admission(repo, plan["headSha"], src, run_dir, source, stamp)
+        if cached != signature:
+            with phase(info, "verifyBlobs"):
+                if not _raw_matches(root, source):
+                    return reject("blob-mismatch")
+            with phase(info, "confirmStamp"):
+                if not admitted.stable():
+                    return reject("changed-during-admission")
+            with phase(info, "publishSignature"):
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as pending:
+                    pending.write(signature)
+                try:
+                    os.replace(pending.name, marker)
+                finally:
+                    Path(pending.name).unlink(missing_ok=True)
+        info["result"] = "admitted"
         return admitted
     except (OSError, gitdiff.GitError):
-        return None
+        return reject("io-or-git-error")
+
 
 def _check_selected_file(repo, name):
     try:

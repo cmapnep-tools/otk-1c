@@ -92,9 +92,32 @@ def public_data(value):
     return _public_value(value)
 
 
+def _checkout_details(info):
+    allowed = {
+        "signature": ("missing", "hit", "invalid", "tree-changed", "stamp-changed",
+                      "tree-and-stamp-changed", "unchecked"),
+        "result": ("admitted", "unsupported-plan", "unsafe-source", "run-inside-repo",
+                   "tree-unavailable", "unverified-layout", "cache-inside-repo",
+                   "blob-mismatch", "changed-during-admission", "io-or-git-error"),
+    }
+    details = {key: info[key] for key, choices in allowed.items() if info.get(key) in choices}
+    if type(info.get("files")) is int and info["files"] >= 0:
+        details["files"] = info["files"]
+    if isinstance(info.get("finalStampValid"), bool):
+        details["finalStampValid"] = info["finalStampValid"]
+    phases = ("gitTree", "initialStamp", "readSignature", "verifyBlobs", "confirmStamp",
+              "publishSignature", "finalStamp", "finalIndex")
+    if isinstance(info.get("seconds"), dict):
+        details["seconds"] = {k: v for k, v in info["seconds"].items()
+                              if k in phases and type(v) in (float, int) and 0 <= v < float("inf")}
+    return details
+
+
 def public_summary(summary):
     """Allowlist для публичной сводки: неизвестные поля и полный текст модулей не проходят."""
     out = {key: _public_value(value) for key, value in summary.items() if key in PUBLIC_SUMMARY_FIELDS}
+    if isinstance(summary.get("checkoutVerification"), dict):
+        out["checkoutVerification"] = _checkout_details(summary["checkoutVerification"])
     out["findings"] = [
         {key: _public_value(value) for key, value in finding.items() if key in PUBLIC_FINDING_FIELDS}
         | {

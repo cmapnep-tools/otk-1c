@@ -20,6 +20,46 @@ class TestGitEnvironment(unittest.TestCase):
                "GIT_OBJECT_DIRECTORY": "objects", "GIT_INDEX_FILE": "selected-index", "PATH": "bin"}
         self.assertEqual(gitdiff.repo_env(env), {"GIT_INDEX_FILE": "selected-index", "PATH": "bin"})
 
+class TestSignature(unittest.TestCase):
+    def test_public_diagnostics_drop_untrusted_fields(self):
+        details = {"signature": "missing", "result": "secret", "files": True, "path": "secret",
+                   "seconds": {"secret": 1, "initialStamp": "secret", "gitTree": 0.1}}
+        public = report.public_summary({"checkoutVerification": details, "findings": [], "infra": []})
+        self.assertEqual(public["checkoutVerification"], {"signature": "missing", "seconds": {"gitTree": 0.1}})
+
+    def test_exact_record_and_miss_reasons(self):
+        for size in (40, 64):
+            tree, stamp = "a" * size, "b" * 64
+            record = f"{tree} {stamp}".encode()
+            for value, reason in (
+                (None, "missing"), (b"", "invalid"), (record + b" ", "invalid"),
+                (record, "hit"), (record.replace(b"a", b"c"), "tree-changed"),
+                (record.replace(b"b", b"c"), "stamp-changed"),
+                (record.replace(b"a", b"c").replace(b"b", b"d"), "tree-and-stamp-changed"),
+            ):
+                self.assertEqual(checkout.signature_reason(value, tree, stamp), reason)
+
+    def test_failed_checks_are_measured_without_publishing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            plan = dict(source="src", sourceFormat="designer-xml", headSha="a" * 40)
+            source = SimpleNamespace(oid="b" * 40, files={})
+            for raw, reason in [(False, "blob-mismatch"), (True, "changed-during-admission")]:
+                info = {}
+                with (patch.object(checkout.GitSource, "open", return_value=source),
+                      patch.object(checkout, "_stamp", side_effect=["a" * 64, "b" * 64]),
+                      patch.object(checkout, "_raw_matches", return_value=raw)):
+                    self.assertIsNone(checkout.admit(repo, plan, root, root, details=info))
+                self.assertEqual(info["result"], reason)
+                self.assertEqual(info["signature"], "missing")
+                self.assertIn("verifyBlobs", info["seconds"])
+                self.assertEqual("confirmStamp" in info["seconds"], raw)
+                self.assertFalse((root / "checkout-signature-v1").exists())
+                self.assertNotIn(str(root), str(info))
+
+
 class TestBlobComparison(unittest.TestCase):
     def test_each_shard_rejects_a_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -453,6 +493,15 @@ class TestCheckout(unittest.TestCase):
             self.assertEqual(first[field], isolated[field])
             self.assertEqual(second[field], isolated[field])
         self.assertIn("checkout.verify", second["timings"])
+        cold, warm = first["checkoutVerification"], second["checkoutVerification"]
+        self.assertEqual((cold["signature"], warm["signature"]), ("missing", "hit"))
+        self.assertTrue(warm["finalStampValid"])
+        self.assertEqual(report.public_summary(second)["checkoutVerification"], warm)
+        for key in ("gitTree", "initialStamp", "readSignature", "finalStamp", "finalIndex"):
+            self.assertGreaterEqual(warm["seconds"][key], 0)
+        for key in ("verifyBlobs", "confirmStamp", "publishSignature"):
+            self.assertIn(key, cold["seconds"])
+            self.assertNotIn(key, warm["seconds"])
         self.assertEqual(second["timings"]["checkout.materialize"], 0)
         self.assertGreater(isolated["timings"]["checkout.materialize"], 0)
 

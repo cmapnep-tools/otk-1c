@@ -5,6 +5,9 @@ import os
 import stat
 import struct
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from ctypes import wintypes as w
 
 from .. import cancellation
@@ -53,13 +56,11 @@ def device(root):
     return buf.value
 
 
+_WORKERS = 8
+_THRESHOLD = 1024
+
+
 def _scan(root, source, volume):
-    # FILE_STAT_INFORMATION (68) includes ChangeTime, FileId and NumberOfLinks in one lookup.
-    name = _Name()
-    obj = _Object(c.sizeof(_Object), None, c.pointer(name), 0x1000, None, None)  # OBJ_DONT_REPARSE
-    status = (c.c_size_t * 2)()
-    info = _Stat()
-    args = c.byref(obj), c.byref(status), c.byref(info), c.sizeof(info), 68
     top = root.lstat()
     if not stat.S_ISDIR(top.st_mode) or top.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return None
@@ -72,6 +73,52 @@ def _scan(root, source, volume):
             parent = parent.rpartition("/")[0]
     remaining = set(source.files)
     pending = [(str(root), "")]
+    if len(remaining) < _THRESHOLD or _WORKERS == 1:
+        return digest.hexdigest() if _walk(volume, pending, dirs, remaining, digest.update) else None
+
+    # Only descend into verified directories. Keep the original depth-first digest order.
+    if not _walk(volume, pending, dirs, remaining, digest.update, root_only=True):
+        return None
+    groups = {prefix: (set(), set()) for _, prefix in pending}
+    for index, paths in enumerate((dirs, remaining)):
+        for path in paths:
+            group = groups.get(path.partition("/")[0] + "/")
+            if group is None:
+                return None
+            group[index].add(path)
+    if not _hash_branches(volume, pending, groups, digest):
+        return None
+    return digest.hexdigest()
+
+
+def _hash_branches(volume, pending, groups, digest):
+    # Bound queued jobs and buffered records even for a very wide tree.
+    jobs = deque()
+    with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+        while pending or jobs:
+            cancellation.checkpoint()
+            while pending and len(jobs) < 2 * _WORKERS:
+                item = pending.pop()
+                jobs.append(pool.submit(copy_context().run, _branch, volume, item, *groups.pop(item[1])))
+            block = jobs.popleft().result()
+            if block is None:
+                return False
+            digest.update(block)
+    return True
+
+
+def _branch(volume, item, dirs, remaining):
+    block = bytearray()
+    return block if _walk(volume, [item], dirs, remaining, block.extend) else None
+
+
+def _walk(volume, pending, dirs, remaining, update, *, root_only=False):
+    # FILE_STAT_INFORMATION (68) includes ChangeTime, FileId and NumberOfLinks in one lookup.
+    name = _Name()
+    obj = _Object(c.sizeof(_Object), None, c.pointer(name), 0x1000, None, None)  # OBJ_DONT_REPARSE
+    status = (c.c_size_t * 2)()
+    info = _Stat()
+    args = c.byref(obj), c.byref(status), c.byref(info), c.sizeof(info), 68
     scanned = 0
     while pending:
         if scanned % 64 == 0:
@@ -101,9 +148,11 @@ def _scan(root, source, volume):
                 remaining.remove(rel)
             else:
                 return None
-            digest.update(rel.encode() + b"\0")
-            digest.update(struct.pack("<QQQQI", info.identity, info.size, info.written, info.changed, info.attributes))
-    return digest.hexdigest() if not dirs and not remaining else None
+            update(rel.encode() + b"\0")
+            update(struct.pack("<QQQQI", info.identity, info.size, info.written, info.changed, info.attributes))
+        if root_only:
+            return True
+    return not dirs and not remaining
 
 
 def _file_time():

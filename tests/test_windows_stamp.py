@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -134,6 +135,64 @@ class TestNativeScan(unittest.TestCase):
         with patch.object(nt, "_wait", return_value=-1):
             self.assertIsNone(self.stamp())
         with patch.object(nt, "_notify", return_value=nt.c.c_void_p(-1).value):
+            self.assertIsNone(self.stamp())
+
+
+class TestParallelScan(TestNativeScan):
+    def setUp(self):
+        self.enterContext(patch.object(nt, "_THRESHOLD", 0))
+        super().setUp()
+
+    def test_digest_order_and_missing_branch(self):
+        for i in range(20):
+            folder = self.root / str(i)
+            folder.mkdir()
+            (folder / "test").write_bytes(b"test")
+            self.source.files[f"{i}/test"] = b""
+        with patch.object(nt, "_WORKERS", 1):
+            expected = checkout._stamp(self.root, self.source, self.root, initial=True)
+        self.assertTrue(expected)
+        self.assertEqual(self.stamp(), expected)
+        self.source.files["missing/test"] = b""
+        self.assertIsNone(self.stamp())
+
+    def test_write_after_branch_completed_invalidates_full_scan(self):
+        branch = nt._branch
+
+        def change(*args):
+            block = branch(*args)
+            path = self.root / "Я" / "x.bsl"
+            st = path.stat()
+            path.write_bytes(b"xyz")
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return block
+
+        with patch.object(nt, "_branch", side_effect=change):
+            self.assertIsNone(self.stamp())
+
+    def test_worker_inherits_cancellation_and_does_not_hide_failure(self):
+        owner = threading.get_ident()
+
+        def cancel():
+            if threading.get_ident() != owner:
+                raise InterruptedError("worker cancelled")
+
+        token = nt.cancellation.active.set(cancel)
+        try:
+            with self.assertRaisesRegex(InterruptedError, "worker cancelled"):
+                self.stamp()
+        finally:
+            nt.cancellation.active.reset(token)
+        self.assertEqual(self.stamp(), self.before)
+
+    def test_branch_failed_query_rejects_checkout(self):
+        query = nt._query
+        owner = threading.get_ident()
+
+        def fail(*args):
+            return query(*args) if threading.get_ident() == owner else -1
+
+        with patch.object(nt, "_query", side_effect=fail):
             self.assertIsNone(self.stamp())
 
 
