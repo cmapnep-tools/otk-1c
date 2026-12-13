@@ -38,7 +38,11 @@ def alive(pid):
         finally:
             kernel.CloseHandle(ctypes.c_void_p(handle))
     status = Path(f"/proc/{pid}/stat")
-    if status.exists() and status.read_text().split(") ")[-1].startswith("Z"):
+    try:
+        state = status.read_text().split(") ")[-1]
+    except OSError:                 # процесс исчез между открытием и чтением
+        return False
+    if state.startswith("Z"):
         return False
     try:
         os.kill(pid, 0)
