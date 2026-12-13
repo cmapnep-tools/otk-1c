@@ -4,6 +4,7 @@ import hashlib
 import os
 import stat
 import struct
+import time
 from ctypes import wintypes as w
 
 from .. import cancellation
@@ -62,7 +63,7 @@ def _scan(root, source, volume):
     top = root.lstat()
     if not stat.S_ISDIR(top.st_mode) or top.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return None
-    digest = hashlib.sha256(f"otk-ntfs-v1:{top.st_dev}:{top.st_ino}\0".encode())
+    digest = hashlib.sha256(f"otk-ntfs-v2:{top.st_dev}:{top.st_ino}\0".encode())
     dirs = set()
     for rel in source.files:
         parent = rel.rpartition("/")[0]
@@ -105,14 +106,38 @@ def _scan(root, source, volume):
     return digest.hexdigest() if not dirs and not remaining else None
 
 
+def _file_time():
+    # Match the coarse system clock used by NTFS, not the precise wall clock.
+    value = c.c_ulonglong()
+    _kernel.GetSystemTimeAsFileTime(c.byref(value))
+    return value.value
+
+
+def _watch_state(watch, started):
+    # A same-size rewrite can restore mtime and still have the original ChangeTime
+    # within one clock tick. Keep the watch armed until that tick has expired.
+    deadline = time.monotonic() + 0.25
+    while True:
+        now = _file_time()
+        if now > started:
+            return _wait(watch, 0)
+        if now < started or time.monotonic() >= deadline:
+            return -1
+        cancellation.checkpoint()
+        state = _wait(watch, 1)
+        if state != 258:
+            return state
+
+
 def scan(root, source, volume, *, initial=False):
     # Catch writes behind the cursor, including additions to directories already enumerated.
     watch = _notify(str(root), True, 0x15f)  # names, attributes, size, write, creation and security
     if watch == c.c_void_p(-1).value:
         return None
     try:
+        started = _file_time()
         result = _scan(root, source, volume)
-        state = _wait(watch, 0)
+        state = _watch_state(watch, started)
         if state == 258:  # WAIT_TIMEOUT
             return result
         # Enumerating a freshly populated subtree can emit a deferred last-write notification.

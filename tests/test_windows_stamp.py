@@ -44,6 +44,24 @@ class TestNativeScan(unittest.TestCase):
         self.assertEqual(st.st_mtime_ns, self.first.stat().st_mtime_ns)
         self.assertNotEqual(self.before, self.stamp())
 
+    def test_same_tick_keeps_watch_until_clock_advances(self):
+        with (patch.object(nt, "_file_time", side_effect=[10, 10, 11]),
+              patch.object(nt, "_wait", return_value=258) as wait):
+            self.assertEqual(self.stamp(), self.before)
+        self.assertEqual([call.args[1] for call in wait.call_args_list], [1, 0])
+
+    def test_same_tick_event_prevents_acceptance(self):
+        with (patch.object(nt, "_file_time", return_value=10),
+              patch.object(nt, "_wait", return_value=0)):
+            self.assertIsNone(self.stamp())
+
+    def test_clock_stalled_or_reversed_rejects_stamp(self):
+        with (patch.object(nt, "_file_time", return_value=10),
+              patch.object(nt.time, "monotonic", side_effect=[1.0, 1.3])):
+            self.assertIsNone(self.stamp())
+        with patch.object(nt, "_file_time", side_effect=[10, 9]):
+            self.assertIsNone(self.stamp())
+
     def test_replacement_even_with_equal_bytes(self):
         other = self.root.parent / "other"
         other.write_bytes(self.first.read_bytes())
