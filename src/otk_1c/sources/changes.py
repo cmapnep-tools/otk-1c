@@ -1,4 +1,5 @@
 """Единый дифф collect и сверка входов сохранённого плана: список изменённых файлов и отпечаток их содержимого."""
+import dataclasses
 import hashlib
 import json
 import os
@@ -20,6 +21,16 @@ def changed_files(plan: dict) -> list[tuple[str, str]]:
 
 def _strip(path, prefix):
     return path[len(prefix):] if prefix and path.startswith(prefix) else path
+
+
+def relative_changes(changes, prefix):
+    """Изменения с путями от корня выгрузки: префикс source снимается ровно один раз (контракт путей плана и
+    diff — модули, metadata, inputPaths и строки отпечатка относительно корня выгрузки)."""
+    if not prefix:
+        return list(changes)
+    return [dataclasses.replace(c, path=_strip(c.path, prefix),
+                                old_path=_strip(c.old_path, prefix) if c.old_path else None)
+            for c in changes]
 
 
 def _file_hash(path):
@@ -59,16 +70,25 @@ def _digest(kind, rows, inputs=(), **extra):
 def worktree_digest(repo, base_sha, prefix, changes, inputs=()):
     """Отпечаток содержимого рабочего дерева по изменённым файлам и прочитанным collect входам (описания
     объектов, конфигурация; плюс baseSha и пути со статусами): повторная правка уже изменённого файла и
-    правка файла метаданных вне диффа меняют отпечаток при том же списке путей."""
-    base = Path(repo)
+    правка файла метаданных вне диффа меняют отпечаток при том же списке путей. Пути changes и inputs — от
+    корня выгрузки; prefix только задаёт каталог выгрузки в репозитории для чтения файлов."""
+    root = Path(repo) / prefix
     rows = []
     for c in changes:
-        rel = _strip(c.path, prefix)
-        old = _strip(c.old_path, prefix) if c.old_path else ""
-        head_hash = "" if c.status == "D" else _file_hash(base / (prefix + rel))
+        rel = c.path
+        old = c.old_path or ""
+        head_hash = "" if c.status == "D" else _file_hash(root / rel)
         rows.append([c.status, rel, old, head_hash])
-    deps = [[rel, _file_hash(base / (prefix + rel))] for rel in sorted(set(inputs))]
+    deps = [[rel, _file_hash(root / rel)] for rel in sorted(set(inputs))]
     return _digest("worktree", rows, deps, baseSha=base_sha)
+
+
+def parent_inputs_digest(parent, paths):
+    """Отпечаток прочитанных collect входов основной конфигурации (родителя расширения) по её текущему
+    содержимому: описание модуля или конфигурация родителя могут измениться отдельно от диффа расширения."""
+    root = Path(parent)
+    rows = [[rel, _file_hash(root / rel)] for rel in sorted(set(paths))]
+    return _digest("parent", rows)
 
 
 def dirs_digest(base_dir, head_dir, changes, inputs=()):
@@ -112,8 +132,8 @@ def _current_inputs(repo, plan: dict):
         return ([(c.status, c.path) for c in entries], dirs_digest(base, head, entries, paths))
     if "headSha" in plan and plan["headSha"] is None and plan.get("baseSha") and not plan.get("headDir"):
         prefix = gitdiff.source_prefix(plan.get("source"))
-        current = gitdiff.changes(repo, plan["baseSha"], gitdiff.WORKTREE, prefix)
-        entries = [(c.status, _strip(c.path, prefix)) for c in current]
+        current = relative_changes(gitdiff.changes(repo, plan["baseSha"], gitdiff.WORKTREE, prefix), prefix)
+        entries = [(c.status, c.path) for c in current]
         paths = _input_paths(plan) or []
         return entries, worktree_digest(repo, plan["baseSha"], prefix, current, paths)
     return None
@@ -126,16 +146,48 @@ def current_changes(repo, plan: dict):
     return None if inputs is None else inputs[0]
 
 
+def _verify_parent_inputs(plan: dict) -> None:
+    """Сверка прочитанных collect входов основной конфигурации (родителя расширения) с её текущим состоянием.
+    Снимок parent, снятый gate (parentDigest), проверяет сам gate; для отдельного плана collect входы родителя
+    сверяются здесь — иначе старый план не назначил бы серверные пробы после изменения флагов в родителе."""
+    if plan.get("parentDigest"):
+        return
+    parent = plan.get("parentDir")
+    if parent is None:
+        if "parentPaths" in plan or "parentInputDigest" in plan:
+            raise InfraError("план сохранён без отпечатка входов основной конфигурации: пересчитайте план "
+                             "(otk collect)", code="input-changed")
+        return
+    paths = plan.get("parentPaths")
+    expected = plan.get("parentInputDigest")
+    if (not isinstance(parent, str) or not parent or not isinstance(paths, list)
+            or not all(isinstance(p, str) and p for p in paths)
+            or not isinstance(expected, str) or not expected):
+        raise InfraError("план сохранён без отпечатка входов основной конфигурации: пересчитайте план "
+                         "(otk collect)", code="input-changed")
+    try:
+        _require_dir(parent, "основной конфигурации")
+        digest = parent_inputs_digest(parent, paths)
+    except OSError as e:
+        raise InfraError(f"входы основной конфигурации недоступны: {e} — пересчитайте план: otk collect",
+                         code="input-changed") from e
+    if digest != expected:
+        raise InfraError("входы основной конфигурации изменились после collect: пересчитайте план (otk collect)",
+                         code="input-changed")
+
+
 def verify_plan_inputs(repo, plan: dict) -> None:
     """Сверка входов сохранённого плана с текущим состоянием: план, посчитанный по прежнему диффу (рабочее
-    дерево git или каталоги «было»/«стало») или прежнему содержимому изменённых файлов, не допускает проб по
-    старому коду. План без отпечатка входов не пропускается молча — нужно пересчитать collect."""
+    дерево git или каталоги «было»/«стало»), прежнему содержимому изменённых файлов или входов основной
+    конфигурации (родителя расширения), не допускает проб по старому коду. План без отпечатка входов не
+    пропускается молча — нужно пересчитать collect."""
     try:
         inputs = _current_inputs(repo, plan)
     except (gitdiff.GitError, OSError) as e:
         raise InfraError(f"входы плана недоступны: {e} — пересчитайте план: otk collect",
                          code="input-changed") from e
     if inputs is None:
+        _verify_parent_inputs(plan)
         return
     current, digest = inputs
     if sorted(changed_files(plan)) != sorted(current):
@@ -148,3 +200,4 @@ def verify_plan_inputs(repo, plan: dict) -> None:
     if expected != digest:
         raise InfraError("содержимое входов плана изменилось после collect: пересчитайте план (otk collect)",
                          code="input-changed")
+    _verify_parent_inputs(plan)

@@ -162,20 +162,30 @@ def public_summary(summary):
         }
         for finding in summary.get("findings", [])
     ]
-    out["notChecked"] = [
-        {key: _public_value(value) for key, value in item.items() if key in PUBLIC_REASON_FIELDS}
-        for item in summary.get("notChecked", [])
-    ]
+    not_checked = []
+    for item in summary.get("notChecked", []):
+        reason = {key: _public_value(value) for key, value in item.items() if key in PUBLIC_REASON_FIELDS}
+        if "reasonCode" in reason and not isinstance(reason["reasonCode"], str):
+            reason.pop("reasonCode")        # испорченный код из файла шага не публикуется
+        not_checked.append(reason)
+    out["notChecked"] = not_checked
     out["uncovered"] = [
         {key: _public_value(value) for key, value in item.items() if key in PUBLIC_UNCOVERED_FIELDS}
         for item in summary.get("uncovered", [])
     ]
-    out["infra"] = [
-        {key: _public_value(value) for key, value in item.items() if key in ("reasonCode", "message")}
-        if isinstance(item, dict)
-        else {"reasonCode": "other", "message": _public_value(str(item))}
-        for item in summary.get("infra", [])
-    ]
+    infra = []
+    for item in summary.get("infra", []):
+        if isinstance(item, dict):
+            entry = {key: _public_value(value) for key, value in item.items() if key in ("reasonCode", "message")}
+            if not isinstance(entry.get("reasonCode"), str) or not entry["reasonCode"]:
+                entry["reasonCode"] = "other"
+            if not isinstance(entry.get("message"), str):
+                raw = entry.get("message")
+                entry["message"] = _public_value("" if raw is None else str(raw))
+        else:
+            entry = {"reasonCode": "other", "message": _public_value(str(item))}
+        infra.append(entry)
+    out["infra"] = infra
     if isinstance(out.get("verification"), dict):
         proof = out["verification"]
         out["verification"] = {

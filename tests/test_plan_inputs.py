@@ -21,6 +21,9 @@ B_PATH = "CommonModules/Н/Ext/Module.bsl"
 CLIENT_FLAGS = (FLAGS.replace("<Server>true</Server>", "<Server>false</Server>")
                 .replace("<ClientManagedApplication>false</ClientManagedApplication>",
                          "<ClientManagedApplication>true</ClientManagedApplication>"))
+EXT_CONFIG = ('<Configuration><Properties><ScriptVariant>Russian</ScriptVariant>'
+              '<ConfigurationExtensionPurpose>AddOn</ConfigurationExtensionPurpose></Properties></Configuration>')
+ADOPTED = '<CommonModule><Properties><ObjectBelonging>Adopted</ObjectBelonging></Properties></CommonModule>'
 EMPTY_RUN = {"timings": {}, "notes": [], "results": [],
              "extCheck": {"modules": [], "contexts": [], "coverage": []}}
 
@@ -217,6 +220,88 @@ class PlanInputsTest(unittest.TestCase):
         self.assertEqual(error.exception.code, "input-changed")
         self.assertIn("содержимое", str(error.exception))
         self.assertIn("otk collect", str(error.exception))
+
+    def test_parent_plan_rejects_parent_change_after_collect(self):
+        """Флаги заимствованного общего модуля читаются из родителя: изменение Server в родителе после
+        collect с --parent отклоняет старый план до открытия базы и проб."""
+        parent, ext = self.tmp / "main", self.tmp / "ext"
+        write(parent, "Configuration.xml", CONFIG)
+        write(parent, "CommonModules/М.xml", CLIENT_FLAGS)
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, "CommonModules/М/Ext/Module.bsl", HEAD_MODULE)
+        plan = collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=parent)
+        self.assertIn("CommonModules/М.xml", plan["parentPaths"])
+        self.assertIn("Configuration.xml", plan["parentPaths"])
+        module = next(m for m in plan["modules"] if m["path"] == M_PATH)
+        self.assertNotIn("Server", module["contexts"])
+        self.assertIn("ThinClient", module["contexts"])
+        changes.verify_plan_inputs(self.tmp, plan)                   # неизменный родитель — план годен
+        write(parent, "CommonModules/М.xml", FLAGS)                  # Server включён в родителе
+        fresh = collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=parent)
+        self.assertIn("Server", next(m for m in fresh["modules"] if m["path"] == M_PATH)["contexts"])
+        with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")):
+            with self.assertRaises(InfraError) as error:
+                runner.run(self.tmp, plan, self.cfg, self.tmp / "run-parent", self.tmp, log=lambda *_a: None)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("основной конфигурации", str(error.exception))
+        self.assertIn("otk collect", str(error.exception))
+
+    def test_worktree_extension_plan_rejects_parent_change(self):
+        """Отдельный git-план расширения (--worktree) тоже привязан к прочитанным входам родителя."""
+        parent = self.tmp / "parent-wt"
+        write(parent, "Configuration.xml", CONFIG)
+        write(parent, "CommonModules/М.xml", CLIENT_FLAGS)
+        repo = self.tmp / "repo-wt-parent"
+        run(self.tmp, "init", "-q", "-b", "master", repo.name)
+        run(repo, "config", "user.email", "t@t")
+        run(repo, "config", "user.name", "t")
+        src = repo / "cf"
+        write(src, "Configuration.xml", EXT_CONFIG)
+        write(src, "CommonModules/М.xml", ADOPTED)
+        write(src, "CommonModules/М/Ext/Module.bsl", BASE_MODULE)
+        run(repo, "add", "-A")
+        run(repo, "commit", "-q", "-m", "base")
+        write(src, M_PATH, HEAD_MODULE)
+        plan = collect.collect(repo, "HEAD", gitdiff.WORKTREE, "cf", ["Server", "ThinClient"], parent=parent)
+        self.assertIn("CommonModules/М.xml", plan["parentPaths"])
+        self.assertEqual(next(m for m in plan["modules"] if m["path"] == M_PATH)["contexts"],
+                         ["ThinClient", "ExternalConnection"])
+        changes.verify_plan_inputs(repo, plan)
+        write(parent, "CommonModules/М.xml", FLAGS)
+        with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")):
+            with self.assertRaises(InfraError) as error:
+                runner.run(repo, plan, self.cfg, self.tmp / "run-wt-parent", repo, log=lambda *_a: None)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("основной конфигурации", str(error.exception))
+
+    def test_worktree_plan_nested_source_paths_strip_prefix_once(self):
+        """Выгрузка с префиксом (source = src или cf) и одноимённый вложенный каталог: префикс снимается один
+        раз в collect и при сверке, поэтому свежий план не отклоняет сам себя."""
+        for source in ("src", "cf"):
+            with self.subTest(source=source):
+                repo = self.tmp / f"repo-prefix-{source}"
+                run(self.tmp, "init", "-q", "-b", "master", repo.name)
+                run(repo, "config", "user.email", "t@t")
+                run(repo, "config", "user.name", "t")
+                root = repo / source
+                write(root, "Configuration.xml", CONFIG)
+                write(root, f"{source}/fixture.txt", "one")
+                write(root, "CommonModules/М.xml", FLAGS)
+                write(root, "CommonModules/М/Ext/Module.bsl", BASE_MODULE)
+                run(repo, "add", "-A")
+                run(repo, "commit", "-q", "-m", "base")
+                write(root, f"{source}/fixture.txt", "two")
+                write(root, M_PATH, HEAD_MODULE)
+                plan = collect.collect(repo, "HEAD", gitdiff.WORKTREE, source, ["Server"])
+                self.assertEqual([m["path"] for m in plan["modules"]], [M_PATH])
+                self.assertEqual([m["path"] for m in plan["metadata"]], [f"{source}/fixture.txt"])
+                self.assertIn("CommonModules/М.xml", plan["inputPaths"])
+                changes.verify_plan_inputs(repo, plan)
+                write(root, f"{source}/fixture.txt", "three")
+                with self.assertRaises(InfraError) as error:
+                    changes.verify_plan_inputs(repo, plan)
+                self.assertEqual(error.exception.code, "input-changed")
 
     def test_worktree_plan_rejects_metadata_outside_diff(self):
         """Worktree plan reads module metadata even when it is absent from the diff; a new untracked metadata

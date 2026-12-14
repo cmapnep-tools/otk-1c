@@ -100,20 +100,36 @@ def classify(text: str | None) -> str:
 
 
 def remediation(code: str) -> str:
-    return CODES.get(code, CODES["other"])
+    return CODES.get(code, CODES["other"]) if isinstance(code, str) else CODES["other"]
+
+
+def reason_code(value: Any, text: str | None = None) -> str:
+    """Строковый код причины: непустая строка — как есть, пустое или нестроковое значение (список, объект,
+    число — из повреждённого файла шага) — по тексту причины; в схемы и множества попадает только строка."""
+    return value if isinstance(value, str) and value else classify(text)
 
 
 def entry(value: str | dict[str, Any]) -> dict[str, Any]:
-    """Сбой инфраструктуры для summary.json: {reasonCode, message}; код места сбоя или по тексту."""
-    value = {"message": value} if isinstance(value, str) else value
-    message = public_text(value["message"])
-    return {"reasonCode": value.get("reasonCode") or classify(value["message"]), "message": message}
+    """Сбой инфраструктуры для summary.json: {reasonCode, message}; код места сбоя или по тексту. Битое
+    значение (нестроковый reasonCode, не объект) не роняет сводку и не публикуется как есть."""
+    if isinstance(value, str):
+        value = {"message": value}
+    if not isinstance(value, dict):
+        value = {"message": str(value)}
+    raw = value.get("message")
+    message_text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
+    return {"reasonCode": reason_code(value.get("reasonCode"), message_text),
+            "message": public_text(message_text)}
 
 
 def item(text: str | None, status: str, code: str | None = None, **extra) -> dict:
     """Причина для JSON: {status, reasonCode, remediation, message, ...extra}; код — по тексту, если не задан."""
-    code = code or classify(text)
-    return {"status": status, "reasonCode": code, "remediation": remediation(code), "message": public_text(text or ""),
+    if text is None:
+        text = ""
+    elif not isinstance(text, str):
+        text = str(text)
+    code = reason_code(code, text)
+    return {"status": status, "reasonCode": code, "remediation": remediation(code), "message": public_text(text),
             **extra}
 
 

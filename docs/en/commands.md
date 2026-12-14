@@ -53,7 +53,14 @@ collect`). The fingerprint covers regular files only (a symlink to a regular fil
 directory, FIFO, device or socket is not opened and gives a type marker. For Git the working-tree fingerprint
 checks the consulted files on disk (including untracked descriptions), while `baseSha` pins “before”. A plan
 without an input fingerprint (`inputDigest`/`inputPaths`, older version) is not silently accepted: run `collect`
-again. `gate --worktree` snapshots the working tree into a commit and does not depend on later edits.
+again. Plan and diff paths are relative to the dump root (`source`); the `source` prefix is stripped exactly once,
+so a nested directory with the same name (`src/src/...` with `source = src`) does not cause a false
+`input-changed` on a fresh plan. An extension plan collected with `--parent` (or `project.parent`) also stores the
+parent inputs it read (`parentDir`, `parentPaths`, `parentInputDigest`: the configuration file and adopted common
+module descriptions) — changing them (for example enabling `Server` in the parent) rejects the old plan with
+`input-changed` before opening the infobase or running probes; the `parent` snapshot of `gate` (`parentDigest`) is
+checked by `gate` itself. `gate --worktree` snapshots the working tree into a commit and does not depend on later
+edits.
 
 ## Command line only
 

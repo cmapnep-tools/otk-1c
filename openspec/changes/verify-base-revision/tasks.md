@@ -97,3 +97,25 @@
   `loadProject = true`); документация RU/EN, OpenSpec, CHANGELOG.
 - [x] 7.5 Тесты (метаданные в обоих каталогах и вне git diff, `inputPaths`, специальные файлы, `reasonCode`
   []/{}, `base_notes` рабочей базы, `doctor`), ruff, mypy, openspec validate, полный unittest.
+
+## 8. Ревью 5828589: входы родителя, снятие префикса путей, reasonCode notChecked
+
+- [x] 8.1 `gate/collect.py`, `sources/changes.py`, `model.py`, `plan.schema.json`, `cli.py`: `collect` и
+  `collect_dirs` с `--parent` (родитель расширения) записывают `parentDir`, прочитанные пути родителя
+  `parentPaths` (файл конфигурации и описания объектов/форм из `module_kinds`) и `parentInputDigest`; отпечаток
+  считается по текущему содержимому файлов родителя. `verify_plan_inputs` сверяет входы родителя до открытия
+  базы и проб (для `--worktree`, `--dir` и коммита Git); план со снимком `gate` (`parentDigest`) проверяет gate.
+  Изменение флага `Server` в родителе после `collect --parent` отклоняет старый план с `input-changed` и
+  рекомендацией `otk collect`.
+- [x] 8.2 `sources/changes.py`, `gate/collect.py`: один контракт путей — относительно корня выгрузки; префикс
+  `source` снимается один раз в `collect` и в сверке (`relative_changes`), `worktree_digest` получает
+  относительные пути и применяет `prefix` только как каталог выгрузки. Тест вложенного одноимённого каталога
+  (`src/src/fixture.txt`) при `source = src` и `cf`, плюс `inputPaths` и последующая правка.
+- [x] 8.3 `gate/report.py`, `gate/reasons.py`, `public.py`: аудит `reasonCode` из `notChecked`/`dbAdmission`/`infra`/
+  `static`/`run` — нестроковые значения нормализуются по тексту причины в `report.build`, `reasons.entry`/`item`/
+  `gate_result` и не публикуются в `summary.json`/`report-result.v1`/`gate-result.v1`; поиск в
+  `BLOCKING_VERDICTS`, `remediation` и публичная проекция не падают на списках/объектах. Сквозной тест
+  `notChecked` с испорченными кодами и корректным `base-not-applied`: сводка и итоги валидны по схемам, код 2.
+- [x] 8.4 Некритичное: гонка между `stat` и `open` в `_file_hash` отмечена в отчёте (не чинилась).
+- [x] 8.5 Документация RU/EN, OpenSpec, CHANGELOG; тесты, `test_review82.py`, ruff, mypy, openspec validate,
+  полный unittest.

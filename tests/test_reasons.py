@@ -103,6 +103,22 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(g.infra[0]["reasonCode"], "no-yaxunit")
         self.assertEqual(g.not_checked[0]["reasonCode"], "no-yaxunit")
 
+    def test_non_string_reason_code_does_not_break_results(self):
+        """Нестроковый reasonCode из битого файла шага не роняет итоги и не попадает в них как есть."""
+        for bad in ([], {}, [1], {"x": 1}, 42, True):
+            with self.subTest(bad=bad):
+                entry = reasons.entry({"message": "нет лицензии", "reasonCode": bad})
+                self.assertEqual(entry["reasonCode"], "no-license")
+                item = reasons.item("нет лицензии", "infra", bad)
+                self.assertEqual((item["reasonCode"], item["remediation"]),
+                                 ("no-license", reasons.CODES["no-license"]))
+                self.assertEqual(reasons.remediation(bad), reasons.CODES["other"])
+        res = reasons.gate_result({**SUMMARY, "code": 2, "notChecked": [
+            {"what": "x", "reason": "что-то другое", "reasonCode": []},
+            {"what": "y", "reason": "не найдено: нет копии ИБ (--ib)", "reasonCode": "no-ib"}]}, "D:/run")
+        self.assertEqual(schema_check.errors(res, schema_check.load("gate-result")), [])
+        self.assertEqual([i["reasonCode"] for i in res["notChecked"]], ["other", "no-ib"])
+
 
 SUMMARY = {"code": 0, "verdict": "можно отправлять", "base": "a", "head": "b", "modules": 1, "queries": 0,
            "findings": [], "uncovered": [], "notes": [], "infra": [], "timings": {},

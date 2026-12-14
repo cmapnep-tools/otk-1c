@@ -147,12 +147,12 @@ def collect(repo, base, head, source_dir, contexts_available, ordinary_applicati
             modules = [c for c in changes if c.status != "D" and module_kinds.is_module(c.path[len(prefix):])]
             gitdiff.fill_lines_batch(repo, base_sha, ref, modules,
                                      prefix)
-        for ch in changes:                                     # дальше пути — от корня выгрузки
-            ch.path = ch.path[len(prefix):]
-            ch.old_path = ch.old_path[len(prefix):] if ch.old_path else None
+        changes = changes_mod.relative_changes(changes, prefix)    # дальше пути — от корня выгрузки
         header = {"base": base, "baseSha": base_sha,
                   "head": "WORKTREE" if worktree else head, "headSha": head_sha}
         consulted = set()
+        parent_consulted = set()
+        parent_root = Path(parent).resolve() if parent else None
 
         def read_base(rel):
             return blobs.show(base_sha, prefix + rel)
@@ -163,10 +163,12 @@ def collect(repo, base, head, source_dir, contexts_available, ordinary_applicati
 
         def compute():
             plan = _collect(header, source_dir, changes, everything, read_base, read_head,
-                            contexts_available, ordinary_application, parent, required_contexts)
+                            contexts_available, ordinary_application, parent_root, required_contexts,
+                            parent_consulted)
             if worktree:
                 plan["inputDigest"] = changes_mod.worktree_digest(repo, base_sha, prefix, changes, consulted)
                 plan["inputPaths"] = sorted(consulted)
+            _record_parent_inputs(plan, parent_root, parent_consulted)
             return plan
 
         directory = (local_cache.directory(repo)
@@ -190,6 +192,8 @@ def collect_dirs(base_dir, head_dir, contexts_available, ordinary_application=Fa
               "head": str(head_dir), "headSha": None, "headDir": str(head_dir)}
     consulted_base = set()
     consulted_head = set()
+    parent_consulted = set()
+    parent_root = Path(parent).resolve() if parent else None
 
     def read_base(rel):
         if base_dir:
@@ -202,17 +206,39 @@ def collect_dirs(base_dir, head_dir, contexts_available, ordinary_application=Fa
         return dirdiff.read(head_dir, rel)
 
     plan = _collect(header, ".", changes, base_dir is None, read_base, read_head,
-                    contexts_available, ordinary_application, parent, required_contexts)
+                    contexts_available, ordinary_application, parent_root, required_contexts,
+                    parent_consulted)
     inputs = sorted(consulted_head | consulted_base)
     plan["inputDigest"] = changes_mod.dirs_digest(base_str, str(head_dir), changes, inputs)
     plan["inputPaths"] = inputs
+    _record_parent_inputs(plan, parent_root, parent_consulted)
     return plan
 
 
+def _record_parent_inputs(plan, parent, consulted):
+    """Привязка плана к прочитанным входам основной конфигурации (родителя расширения)."""
+    if parent is None:
+        return
+    plan["parentDir"] = str(parent)
+    plan["parentPaths"] = sorted(consulted)
+    plan["parentInputDigest"] = changes_mod.parent_inputs_digest(parent, consulted)
+
+
+def _parent_layout(parent, consulted):
+    """Формат основной конфигурации с записью проверенных файлов конфигурации (как layout.detect)."""
+    for fmt in layout.FORMATS.values():
+        consulted.add(fmt.config_file)
+        if fmt.is_root(parent):
+            return fmt
+    return None
+
+
 def _collect(header, source_dir, changes, everything, read_base, read_head, contexts_available, ordinary_application,
-             parent=None, required_contexts=()):
+             parent=None, required_contexts=(), parent_consulted=None):
     """changes — изменения с путями от корня выгрузки (строки заполнены, кроме everything — все строки новые);
-    read_base / read_head(rel) -> текст файла в редакции «было» / «стало» или None."""
+    read_base / read_head(rel) -> текст файла в редакции «было» / «стало» или None. parent_consulted получает
+    пути, прочитанные из основной конфигурации (родителя расширения), для отпечатка входов."""
+    parent_consulted = parent_consulted if parent_consulted is not None else set()
     # формат — по «стало», затем по «было» (проект мог перейти из одного формата в другой)
     lay = layout.detect_read(read_head) or layout.detect_read(read_base)
     if lay is None and not changes:
@@ -220,8 +246,13 @@ def _collect(header, source_dir, changes, everything, read_base, read_head, cont
     if lay is None:
         raise InfraError("нет файла конфигурации (Configuration.xml или Configuration/Configuration.mdo) "
                          f"в {source_dir}", code="no-source")
-    parent_lay = layout.detect(parent) if parent else None      # основная конфигурация — со своим форматом
-    read_parent = (lambda rel: dirdiff.read(parent, rel)) if parent_lay else None
+    parent_lay = _parent_layout(parent, parent_consulted) if parent else None  # своя раскладка у родителя
+
+    def _read_parent(rel):
+        parent_consulted.add(rel)
+        return dirdiff.read(parent, rel)
+
+    read_parent = _read_parent if parent_lay else None
     parent_lay = parent_lay or lay
     cfg_text = read_head(lay.config_file) or read_base(lay.config_file)
     props = lay.properties(cfg_text)
