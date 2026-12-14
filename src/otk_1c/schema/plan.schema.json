@@ -10,6 +10,7 @@
     "queryChecksDisabled": {"type": "boolean", "description": "Проверка запросов явно отключена в профиле строгого прогона"},
     "parentDigest": {"type":"string","pattern":"^[0-9a-f]{64}$"},
     "inputDigest": {"type":"string","pattern":"^[0-9a-f]{64}$","description":"отпечаток содержимого входов плана (рабочее дерево git или каталоги «было»/«стало»): run сверяет его перед пробами"},
+    "inputPaths": {"type":"array","uniqueItems":true,"items":{"type":"string","minLength":1},"description":"прочитанные collect пути-входы плана (файл конфигурации, описания объектов и форм, включая файлы вне диффа): входят в inputDigest и сверяются перед пробами"},
     "criticalRules": {"type":"array","uniqueItems":true,"items":{"type":"string","pattern":"^(bslls|bsla):[A-Za-z][A-Za-z0-9_]*$"}},
     "schema": {"const": "otk.plan.v1"},
     "version": {"type": "string", "description": "версия ОТК"},

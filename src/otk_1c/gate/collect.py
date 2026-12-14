@@ -139,10 +139,9 @@ def collect(repo, base, head, source_dir, contexts_available, ordinary_applicati
     if head_sha is None and head is not gitdiff.WORKTREE:
         head_sha = gitdiff.rev(repo, head)
     ref = head_sha or head
+    worktree = head is gitdiff.WORKTREE
     with gitdiff.Blobs(repo) as blobs:
         changes = sorted(gitdiff.changes(repo, base_sha, ref, prefix), key=lambda c: c.path)
-        digest = (changes_mod.worktree_digest(repo, base_sha, prefix, changes)
-                  if head is gitdiff.WORKTREE else None)
         everything = gitdiff.is_empty_tree(repo, base_sha)     # gate --all: diff не нужен, все строки новые
         if not everything:
             modules = [c for c in changes if c.status != "D" and module_kinds.is_module(c.path[len(prefix):])]
@@ -152,14 +151,26 @@ def collect(repo, base, head, source_dir, contexts_available, ordinary_applicati
             ch.path = ch.path[len(prefix):]
             ch.old_path = ch.old_path[len(prefix):] if ch.old_path else None
         header = {"base": base, "baseSha": base_sha,
-                  "head": head if head is not gitdiff.WORKTREE else "WORKTREE", "headSha": head_sha,
-                  **({"inputDigest": digest} if digest else {})}
-        def compute():
-            return _collect(header, source_dir, changes, everything, lambda rel: blobs.show(base_sha, prefix + rel),
-                            lambda rel: blobs.show(ref, prefix + rel), contexts_available, ordinary_application, parent,
-                            required_contexts)
+                  "head": "WORKTREE" if worktree else head, "headSha": head_sha}
+        consulted = set()
 
-        directory = local_cache.directory(repo) if head_sha and not parent and not everything else None
+        def read_base(rel):
+            return blobs.show(base_sha, prefix + rel)
+
+        def read_head(rel):
+            consulted.add(rel)             # описание объекта, конфигурация — входы плана вне диффа
+            return blobs.show(ref, prefix + rel)
+
+        def compute():
+            plan = _collect(header, source_dir, changes, everything, read_base, read_head,
+                            contexts_available, ordinary_application, parent, required_contexts)
+            if worktree:
+                plan["inputDigest"] = changes_mod.worktree_digest(repo, base_sha, prefix, changes, consulted)
+                plan["inputPaths"] = sorted(consulted)
+            return plan
+
+        directory = (local_cache.directory(repo)
+                     if head_sha and not worktree and not parent and not everything else None)
         return _cached_collect(directory, repo, header, changes, source_dir, contexts_available, ordinary_application,
                                required_contexts, compute)
 
@@ -176,12 +187,26 @@ def collect_dirs(base_dir, head_dir, contexts_available, ordinary_application=Fa
     changes = dirdiff.changes(base_dir, head_dir, module_kinds.is_module)
     base_str = str(base_dir) if base_dir else None
     header = {"base": base_str, "baseSha": None, "baseDir": base_str,
-              "head": str(head_dir), "headSha": None, "headDir": str(head_dir),
-              "inputDigest": changes_mod.dirs_digest(base_str, str(head_dir), changes)}
-    return _collect(header, ".", changes, base_dir is None,
-                    (lambda rel: dirdiff.read(base_dir, rel)) if base_dir else (lambda rel: None),
-                    lambda rel: dirdiff.read(head_dir, rel), contexts_available, ordinary_application, parent,
-                    required_contexts)
+              "head": str(head_dir), "headSha": None, "headDir": str(head_dir)}
+    consulted_base = set()
+    consulted_head = set()
+
+    def read_base(rel):
+        if base_dir:
+            consulted_base.add(rel)
+            return dirdiff.read(base_dir, rel)
+        return None
+
+    def read_head(rel):
+        consulted_head.add(rel)
+        return dirdiff.read(head_dir, rel)
+
+    plan = _collect(header, ".", changes, base_dir is None, read_base, read_head,
+                    contexts_available, ordinary_application, parent, required_contexts)
+    inputs = sorted(consulted_head | consulted_base)
+    plan["inputDigest"] = changes_mod.dirs_digest(base_str, str(head_dir), changes, inputs)
+    plan["inputPaths"] = inputs
+    return plan
 
 
 def _collect(header, source_dir, changes, everything, read_base, read_head, contexts_available, ordinary_application,

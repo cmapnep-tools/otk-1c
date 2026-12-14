@@ -18,6 +18,9 @@ B_MODULE = "Процедура Б() Экспорт\n\tБ = 1;\nКонецПро�
 B_AFTER = "Процедура Б() Экспорт\n\tБ = 2;\nКонецПроцедуры\n"
 M_PATH = "CommonModules/М/Ext/Module.bsl"
 B_PATH = "CommonModules/Н/Ext/Module.bsl"
+CLIENT_FLAGS = (FLAGS.replace("<Server>true</Server>", "<Server>false</Server>")
+                .replace("<ClientManagedApplication>false</ClientManagedApplication>",
+                         "<ClientManagedApplication>true</ClientManagedApplication>"))
 EMPTY_RUN = {"timings": {}, "notes": [], "results": [],
              "extCheck": {"modules": [], "contexts": [], "coverage": []}}
 
@@ -115,11 +118,13 @@ class PlanInputsTest(unittest.TestCase):
         fill_dirs(old, BASE_MODULE, B_MODULE)
         fill_dirs(new, HEAD_MODULE, B_MODULE)
         dir_plan = collect.collect_dirs(old, new, ["Server"])
-        dir_legacy = {k: v for k, v in dir_plan.items() if k != "inputDigest"}
-        with self.assertRaises(InfraError) as error:
-            changes.verify_plan_inputs(self.tmp, dir_legacy)
-        self.assertEqual(error.exception.code, "input-changed")
-        self.assertIn("без отпечатка", str(error.exception))
+        for dir_legacy in ({k: v for k, v in dir_plan.items() if k != "inputDigest"},
+                           {k: v for k, v in dir_plan.items() if k != "inputPaths"}):
+            with self.subTest(keys=sorted(k for k in dir_plan if k not in dir_legacy)):
+                with self.assertRaises(InfraError) as error:
+                    changes.verify_plan_inputs(self.tmp, dir_legacy)
+                self.assertEqual(error.exception.code, "input-changed")
+                self.assertIn("без отпечатка", str(error.exception))
 
     def test_dir_plan_rejects_removed_added_renamed_files(self):
         for mutation in ("delete", "add", "rename"):
@@ -187,6 +192,76 @@ class PlanInputsTest(unittest.TestCase):
                 changes.verify_plan_inputs(self.tmp, candidate)
             self.assertEqual(error.exception.code, "input-changed")
             self.assertIn("недоступен", str(error.exception))
+
+    def test_dir_plan_rejects_metadata_changed_in_both_dirs_outside_diff(self):
+        """Set Server in both base and head metadata without touching BSL: diff and content digest of changed
+        files stay the same, but collect read the metadata for contexts — old plan must be rejected."""
+        old, new = self.tmp / "old", self.tmp / "new"
+        fill_dirs(old, BASE_MODULE, B_MODULE)
+        fill_dirs(new, HEAD_MODULE, B_MODULE)
+        write(old, "CommonModules/М.xml", CLIENT_FLAGS)
+        write(new, "CommonModules/М.xml", CLIENT_FLAGS)
+        plan = collect.collect_dirs(old, new, ["Server", "ThinClient"])
+        self.assertIn("CommonModules/М.xml", plan["inputPaths"])
+        module = next(m for m in plan["modules"] if m["path"] == M_PATH)
+        self.assertNotIn("Server", module["contexts"])
+        self.assertIn("ThinClient", module["contexts"])
+        write(old, "CommonModules/М.xml", FLAGS)                # тот же файл в обоих каталогах: не в диффе
+        write(new, "CommonModules/М.xml", FLAGS)
+        self.assertEqual(changes.current_changes(self.tmp, plan), [("M", M_PATH)])
+        fresh = collect.collect_dirs(old, new, ["Server", "ThinClient"])
+        self.assertIn("Server", next(m for m in fresh["modules"] if m["path"] == M_PATH)["contexts"])
+        with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")):
+            with self.assertRaises(InfraError) as error:
+                runner.run(self.tmp, plan, self.cfg, self.tmp / "run-meta", self.tmp, log=lambda *_a: None)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("содержимое", str(error.exception))
+        self.assertIn("otk collect", str(error.exception))
+
+    def test_worktree_plan_rejects_metadata_outside_diff(self):
+        """Worktree plan reads module metadata even when it is absent from the diff; a new untracked metadata
+        file changes the plan inputs while git diff still reports only the changed module."""
+        repo = self.tmp / "repo-meta"
+        run(self.tmp, "init", "-q", "-b", "master", repo.name)
+        run(repo, "config", "user.email", "t@t")
+        run(repo, "config", "user.name", "t")
+        src = repo / "src" / "cf"
+        write(src, "Configuration.xml", CONFIG)
+        write(src, M_PATH, BASE_MODULE)                         # описания общего модуля пока нет
+        run(repo, "add", "-A")
+        run(repo, "commit", "-q", "-m", "base")
+        write(src, M_PATH, HEAD_MODULE)
+        plan = collect.collect(repo, "HEAD", gitdiff.WORKTREE, "src/cf", ["Server", "ThinClient"])
+        self.assertIn("CommonModules/М.xml", plan["inputPaths"])
+        self.assertEqual(next(m for m in plan["modules"] if m["path"] == M_PATH)["contexts"], [])
+        write(src, "CommonModules/М.xml", FLAGS)                # неотслеживаемый файл вне git diff
+        self.assertEqual(changes.current_changes(repo, plan), [("M", M_PATH)])
+        with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")):
+            with self.assertRaises(InfraError) as error:
+                runner.run(repo, plan, self.cfg, self.tmp / "run-meta", repo, log=lambda *_a: None)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("содержимое", str(error.exception))
+
+    def test_file_hash_never_opens_special_files(self):
+        import os
+
+        directory = self.tmp / "dir"
+        directory.mkdir()
+        self.assertTrue(changes._file_hash(directory).startswith("special:"))
+        self.assertEqual(changes._file_hash(self.tmp / "нет"), "")
+        file = self.tmp / "file"
+        file.write_text("x", encoding="utf-8")
+        try:
+            link = self.tmp / "link"
+            link.symlink_to(file)
+        except (OSError, NotImplementedError):
+            link = None
+        if link is not None:
+            self.assertEqual(changes._file_hash(link), changes._file_hash(file))
+        if hasattr(os, "mkfifo"):
+            fifo = self.tmp / "fifo"
+            os.mkfifo(fifo)
+            self.assertTrue(changes._file_hash(fifo).startswith("special:"))
 
     def test_unchanged_worktree_plan_runs(self):
         repo, _ = self.git_repo()

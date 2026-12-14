@@ -565,8 +565,10 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
     # Для прежних run.v1 без dbAdmission сохраняем явные коды пропусков; битое поле не роняет сводку.
     blocked = {i["reasonCode"] for i in run_.get("notChecked", [])
                if i.get("reasonCode") in decision.BLOCKING_VERDICTS}
-    if isinstance(raw_admission, dict) and raw_admission.get("reasonCode") in decision.BLOCKING_VERDICTS:
-        blocked.add(raw_admission["reasonCode"])
+    if isinstance(raw_admission, dict):
+        code_ = raw_admission.get("reasonCode")
+        if isinstance(code_, str) and code_ in decision.BLOCKING_VERDICTS:
+            blocked.add(code_)
     summary["code"], summary["verdict"] = verdict(
         plan, findings, static, run, infra, designer, missing, blocked,
         bslls_gap=bool(plan.get("requireBslls") and bslls_gaps),

@@ -118,6 +118,11 @@ class EnvironmentTest(unittest.TestCase):
             (tmp / platform.exe_name("ibcmd")).write_bytes(b"")
             found = doctor.environment({"environment": {**base, "connection": "/Fbase"}})
             self.assertTrue(found["yaxunit-admission"][0])
+            for cfg in ({"environment": {**base, "connection": None, "ib": "/Fbase"}},
+                        {"environment": {**base, "loadProject": True}},
+                        {"environment": base, "project": {"extension": "Расш"}}):
+                with self.subTest(cfg=cfg):
+                    self.assertNotIn("yaxunit-admission", doctor.environment(cfg))
 
     def test_doctor_accounts_for_yaxunit_admission_in_working_base(self):
         """server = yaxunit и рабочая база без loadProject: без допуска YAxUnit обязательная проверка
@@ -144,11 +149,12 @@ class EnvironmentTest(unittest.TestCase):
             cfg_lp = config._merge(config.DEFAULTS, {"project": {},
                                                      "environment": {**base, "loadProject": True},
                                                      "checks": mode})
-            res = doctor.result(cfg_lp)
+            no_admission = {k: v for k, v in found.items() if k != "yaxunit-admission"}
+            with mock.patch.object(doctor, "environment", return_value=no_admission):
+                res = doctor.result(cfg_lp)
             self.assertEqual(res["code"], 0)
             self.assertEqual(next(c for c in res["checks"] if c["name"] == "probes-client")["state"], "available")
-            env_row = next(e for e in res["environment"] if e["name"] == "yaxunit-admission")
-            self.assertEqual(env_row["reasonCode"], "base-check-failed")
+            self.assertNotIn("yaxunit-admission", [e["name"] for e in res["environment"]])
 
     def test_linux_display(self):
         """Linux: без дисплея (нет Xvfb и DISPLAY) копия ИБ бесполезна — пробы недоступны, статика доступна."""
