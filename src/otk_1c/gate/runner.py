@@ -16,6 +16,8 @@ from ..probes.platform import Platform, com_progid
 from ..sources import gitdiff, layout
 from . import report
 
+RUNTIME = ("probes-server", "probes-client", "queries", "scenarios", "smoke")   # исполняют конфигурацию БД
+
 
 def _announce_results(gate, plan, rows):
     if gate and gate.on_blocker and rows:
@@ -45,6 +47,10 @@ def ensure_tools(platform, run_dir, env, config_root, extra_renames=()):
 
 def install_tools(session, platform, run_dir, env, config_root, extra_renames=()):
     """Инструменты: в своей копии — по состоянию (ensure_tools), в рабочей базе — на время проверки."""
+    if session is not None and env.get("preinstalledTools") is True:
+        if extra_renames:
+            raise InfraError("конфликт имён предустановленного YAxUnit", code="no-yaxunit")
+        return "предустановленные YAxUnit и otk"
     if session is None:
         return ensure_tools(platform, run_dir, env, config_root, extra_renames)
     cfe = env.get("yaxunit")
@@ -94,7 +100,7 @@ def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None):
     out["notes"].append(restored)
     if session.unrestored:                # проверка прошла, а база не возвращена — не зелёный прогон
         out["infra"] = out.get("infra", []) + [{"message": restored, "reasonCode": "restore-failed"}]
-    return write(run_dir, {**out, "notes": base_notes(plan) + out["notes"]}, gate, own)
+    return write(run_dir, out, gate, own)
 
 
 def restore(session, log, error=None):
@@ -139,37 +145,35 @@ def _build(repo, plan, cfg, run_dir, tree_root, platform, session):
         return session.load_project_extension(Path(tree_root) / src, extension)
     if session and not env.get("loadProject"):
         platform.unlock()                 # база занята — проверка не начинается
-        return {"action": "рабочая база: основная конфигурация считается загруженной (loadProject — загружать)"}
+        return {"action": "рабочая база: загрузка основной конфигурации отключена"}
     if plan.get("headDir"):               # без git: контракт — в копии уже «было» (build.build_dirs)
         return build.build_dirs(plan, platform, run_dir, extension=extension)
     return build.build(repo, plan["headSha"] or gitdiff.rev(repo, "HEAD"), src, tree_root, platform, run_dir,
                        extension=extension)
 
 
-RUNTIME = ("probes-server", "probes-client", "queries", "scenarios", "smoke")   # исполняют конфигурацию БД
+def has_yaxunit(env):
+    cfe = env.get("yaxunit")
+    return bool(env.get("connection") and env.get("preinstalledTools") is True) or bool(cfe and Path(cfe).exists())
 
 
 def runtime_targets(plan, gate, env=None, platform=None, have=None, com_check=None):
     """Проверки RUNTIME, у которых есть фактические цели в плане, которые включены и чьи зависимости доступны:
     они реально исполнят код базы. Без запуска исполнителей и установки расширений — те же условия, что у
     select исполнителей (Com.select/Com.run, Probes.select/run, build_items, Smoke.select, Scenarios.select и
-    Gate.ready). have — какие зависимости есть ({"ib", "yaxunit", "com"}), com_check() — проверить
-    COM-соединение (результат кешируется)."""
+    Gate.ready). Цели берутся у исполнителей (execution_targets), have — какие зависимости есть
+    ({"ib", "yaxunit", "com"}), com_check() — проверить COM-соединение (результат кешируется)."""
     available = list(plan.get("contextsAvailable") or ())
     modules = list(plan.get("modules") or ())
     ec_off = "ExternalConnection" not in available
     accessible = ([m for m in modules if m.get("contexts") != ["ExternalConnection"]]
                   if ec_off else modules)
+    needed = {name for executor in executors.EXECUTORS
+              for name, present in executor.execution_targets(plan).items() if present}
+    enabled = {name: name in needed and gate.enabled(name) for name in gate.mode}
 
     def strategy(m):
         return (m.get("probe") or {}).get("strategy")
-
-    def com_server_entry(m):
-        """Модуль входит в server Com.select: suitable, needsPlainServerProbe или модуль внешнего соединения.
-        При непустом server Com.run открывает сеанс (Connect), даже если COM-проба модуля не строится
-        (needsPlainServerProbe/session-start) — исполняется стартовый код базы."""
-        return (bool(com.suitable(m)) or bool(m.get("needsPlainServerProbe"))
-                or m.get("kind") == "ExternalConnectionModule")
 
     def yax_server_entry(m):
         """YAxUnit реально построит серверную пробу build_items по переданному модулю (server_plain):
@@ -182,30 +186,18 @@ def runtime_targets(plan, gate, env=None, platform=None, have=None, com_check=No
         return bool(m.get("needsPlainServerProbe")) or (
             bool(com.suitable(m)) and m.get("contexts") != ["ExternalConnection"])
 
-    com_server = any(com_server_entry(m) for m in accessible)
     yax_server = any(yax_server_entry(m) for m in accessible)
-    queries = any(q.get("complete") for q in plan.get("queries") or ())
-    session_start = any(strategy(m) == "session-start"
-                        and m.get("kind") != "ExternalConnectionModule" for m in modules)
-    client = bool(yaxunit.build_items(modules, [], set(), available) or session_start)
-    present = {
-        "probes-server": com_server or yax_server,
-        "probes-client": client,
-        "queries": queries,
-        "scenarios": bool(plan.get("scenarios")),
-        "smoke": bool(plan.get("smoke")) and "ThinClient" in available,
-    }
+    # COM-цели (любой непустой server Com.select — suitable, needsPlainServerProbe, ExternalConnectionModule —
+    # и полные queries): при запуске COM открывает сеанс (Connect), даже если COM-проба модуля не строится
+    # (needsPlainServerProbe/session-start) — исполняется стартовый код базы
+    com_server = "probes-server" in needed
+    queries = "queries" in needed
     env = env or {}
     if have is None:
-        if env:
-            cfe = env.get("yaxunit")
-            have = {"ib": True, "yaxunit": bool(cfe and Path(cfe).exists())}
-        else:
-            have = {"ib": True, "yaxunit": True}
+        have = {"ib": True, "yaxunit": has_yaxunit(env) if env else True}
     ib_ok = bool(have.get("ib", True))
     yaxunit_ok = bool(have.get("yaxunit"))
     yax_ok = ib_ok and yaxunit_ok
-    enabled = {name: present[name] and gate.mode[name] != "off" for name in RUNTIME}
     # COM — по тем же условиям, что Com.select: внешнее соединение доступно, сервер не на YAxUnit и есть
     # включённая цель probes-server (любой непустой server) или полные queries; проверяется, только когда
     # без него цель не доказана YAxUnit
@@ -231,7 +223,7 @@ def runtime_targets(plan, gate, env=None, platform=None, have=None, com_check=No
         "scenarios": enabled["scenarios"] and yax_ok,
         "smoke": enabled["smoke"] and yax_ok,
     }
-    return [name for name in RUNTIME if possible[name]]
+    return [name for name in RUNTIME if possible.get(name)]
 
 
 def db_config_changed(platform, progid):
@@ -275,9 +267,35 @@ def _apply_db_config(ctx, session, runtime=RUNTIME):
         ctx.timings["revisionDump"] = round(state.seconds, 1)
         ctx.notes.append(note)
         ctx.log(note)
-    if state is not None and state.status != "present":
-        # редакция не подтверждена: КонфигурацияИзменена() не проверяем — её подключение через COM могло бы
-        # исполнить стартовый код старой базы до блока; на вердикт это уже не влияет
+    # проверка «применено к БД» — после выгрузки (остаточная гонка: сторонний Конфигуратор/EDT может менять базу);
+    # при расхождении или неподтверждённой редакции её не выполняем: подключение к базе через COM (Connect) или
+    # серверный тест YAxUnit могли бы исполнить стартовый код старой базы до блока
+    confirmed = state is None or state.status == "present"
+    via_yax = ctx.env.get("executors", {}).get("server") == "yaxunit"
+    changed = None
+    if confirmed and via_yax:
+        started = time.perf_counter()
+        if ctx.env.get("preinstalledTools") is True or platform.ibcmd_usable():
+            ctx.ensure_tools()
+            changed = yaxunit.application_changed(platform, ctx.run_dir)
+        else:
+            ctx.notes.append("допуск YAxUnit требует ibcmd для файловой ИБ или preinstalledTools = true")
+        ctx.timings["admissionYax"] = round(time.perf_counter() - started, 3)
+    elif confirmed:
+        changed = db_config_changed(platform, progid)
+    ctx.admission = {
+        "provider": ("yaxunit" if via_yax else "com") if confirmed else None,
+        "revision": state.status if state else "vendor",
+        "application": ("not-checked" if not confirmed else "unknown" if changed is None
+                        else "pending" if changed else "applied"),
+        "compared": len(state.compared) if state else 0,
+        "mismatched": len(state.mismatched) if state else 0,
+        "unchecked": len(state.unchecked) if state else 0,
+        "reasonCode": None,
+    }
+    if changed is False:
+        return None
+    if state is not None and not confirmed:
         if state.status == "mismatch":
             reason = ("база не содержит редакцию проекта (сравнены только изменённые файлы плана): "
                       f"{state.describe()}")
@@ -287,23 +305,19 @@ def _apply_db_config(ctx, session, runtime=RUNTIME):
                       f"{state.describe()}")
             note = "изменённый набор проекта в рабочей базе не подтверждён: пробы исполнения не выполнялись"
         code = "revision-missing"
+    elif changed is True:
+        reason = ("основная конфигурация рабочей базы не применена к БД (КонфигурацияИзменена): "
+                  "пробы исполнили бы прежний код — обновите конфигурацию базы данных")
+        code = "base-not-applied"
+        note = "конфигурация БД рабочей базы не обновлена: пробы исполнения не выполнялись"
     else:
-        # проверка «применено к БД» — после выгрузки (остаточная гонка: сторонний Конфигуратор/EDT может
-        # менять базу); для present и --vendor это часть проверки применения
-        changed = db_config_changed(platform, progid)
-        if changed is False:
-            return None
-        if changed is True:
-            reason = ("основная конфигурация рабочей базы не применена к БД (КонфигурацияИзменена): "
-                      "пробы исполнили бы прежний код — обновите конфигурацию базы данных")
-            code = "base-not-applied"
-            note = "конфигурация БД рабочей базы не обновлена: пробы исполнения не выполнялись"
-        else:
-            reason = ("применение конфигурации к БД не проверить (COM): пробы исполнили бы "
-                      "неизвестный код — проверьте обновление базы или задайте loadProject = true")
-            code = "base-check-failed"
-            note = ("применение конфигурации рабочей базы к БД не проверено (COM): "
-                    "пробы исполнения не выполнялись")
+        provider = "YAxUnit" if via_yax else "COM"
+        reason = (f"применение конфигурации к БД не проверить ({provider}): пробы исполнили бы "
+                  "неизвестный код — проверьте обновление базы и настройки подключения")
+        code = "base-check-failed"
+        note = (f"применение конфигурации рабочей базы к БД не проверено ({provider}): "
+                "пробы исполнения не выполнялись")
+    ctx.admission["reasonCode"] = code
     for name in runtime:
         ctx.gate.block(name, reason, code)
     return note
@@ -352,8 +366,7 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
             ctx.notes.append(b[key])
             log(f"сборка: {b[key]}")
     log(f"сборка: {b['action']} ({ctx.timings['build']} c" + edt_note)
-    cfe = env.get("yaxunit")
-    ctx.have.update({"ib": True, "yaxunit": bool(cfe and Path(cfe).exists())})
+    ctx.have.update({"ib": True, "yaxunit": has_yaxunit(env)})
     if plan.get("vendor") or (session and not extension and not env.get("loadProject")):
         def probe_com():
             if ctx.com_probe is None:
@@ -362,7 +375,7 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
             return ctx.com_probe[0]
 
         targets = (runtime_targets(plan, ctx.gate, env, platform, ctx.have, probe_com) if session
-                   else list(RUNTIME))
+                   else ())
         if not session or targets:           # без намеченных проверок исполнения сверка не нужна (и копия не меняется)
             note = _apply_db_config(ctx, session, targets)
             if note:
@@ -401,7 +414,8 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
     # extCheck — чем прогон закрыл «не покрыто»: без него report не отличит модули, проверенные расширенной
     # проверкой (у них нет ни результатов, ни записей), от непроверенных (--static-only). coverage — пары
     # «модуль × контекст»: канарейка в выводе Конфигуратора подтверждает компиляцию только своего режима
-    return {"timings": ctx.timings, "notes": ctx.notes, "results": _normalize(ctx.results, plan["modules"]),
+    return {**({"dbAdmission": ctx.admission} if ctx.admission else {}),
+            "timings": ctx.timings, "notes": ctx.notes, "results": _normalize(ctx.results, plan["modules"]),
             "extCheck": {"modules": sorted(ctx.covered), "contexts": sorted(ctx.ext_contexts),
                          "coverage": [{"module": path, "contexts": sorted(found)}
                                       for path, found in sorted(ctx.covered.items())]}}

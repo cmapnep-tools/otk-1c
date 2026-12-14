@@ -7,6 +7,19 @@
   "required": ["schema", "version", "plan", "timings", "notes", "results", "notChecked", "infra"],
   "additionalProperties": false,
   "properties": {
+    "dbAdmission": {
+      "type": "object", "additionalProperties": false,
+      "required": ["revision", "application", "compared", "mismatched", "unchecked", "reasonCode"],
+      "properties": {
+        "provider": {"enum": [null, "com", "yaxunit"]},
+        "revision": {"enum": ["present", "mismatch", "unknown", "vendor"]},
+        "application": {"enum": ["applied", "pending", "unknown", "not-checked"]},
+        "compared": {"type": "integer", "minimum": 0},
+        "mismatched": {"type": "integer", "minimum": 0},
+        "unchecked": {"type": "integer", "minimum": 0},
+        "reasonCode": {"enum": [null, "revision-missing", "base-not-applied", "base-check-failed"]}
+      }
+    },
     "$comment": {"type": "string", "description": "внутренний файл ОТК, не контракт"},
     "schema": {"const": "otk.run.v1"},
     "version": {"type": "string", "description": "версия ОТК"},

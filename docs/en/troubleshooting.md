@@ -21,7 +21,8 @@
   through the thin client ([YAxUnit](https://github.com/bia-technologies/yaxunit)), with a note in the summary. A
   compilation error on connection (the session module, global modules) is a finding. To get COM back — register the
   connector (`regsvr32 comcntr.dll` from the `bin` directory of the platform, as administrator); to always go without
-  COM — `executors.server = "yaxunit"`. The Platform Tools hook does not install YAxUnit into a production infobase:
+  COM — `executors.server = "yaxunit"`; for a production infobase without COM see [EDT](../edt.md#linux) (in
+  Russian), and an unavailable admission executor gives `base-check-failed` and blocks runtime probes. The Platform Tools hook does not install YAxUnit into a production infobase:
   without COM its probes are skipped with a note. YAxUnit compiles in the “Server” context, without an external
   connection: the external connection module and the code under `#Если ВнешнееСоединение` bypassing COM are “not
   verified”. To not check the external connection locally at all — remove `ExternalConnection` from

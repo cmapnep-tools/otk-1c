@@ -32,15 +32,10 @@ from ..errors import InfraError
 from ..probes.platform import CHECK_MODES
 from ..public import public_summary as public_summary
 from ..sources import bsl, contexts, gitdiff, layout
-from . import query_cases, reasons, verification
+from . import decision, query_cases, reasons, verification
+from .decision import checked_count as checked_count, verdict as verdict
 
 PROBE_FAIL = model.FAIL
-# вердикт кода 2, когда рабочая база заблокировала пробы исполнения (коды причин — reasons.BLOCKING_CODES)
-BLOCKING_VERDICTS = {
-    "revision-missing": "пробы исполнения не выполнялись: редакция проекта в базе не подтверждена",
-    "base-not-applied": "пробы исполнения не выполнялись: конфигурация базы не обновлена (КонфигурацияИзменена)",
-    "base-check-failed": "пробы исполнения не выполнялись: применение конфигурации к базе не проверить (COM)",
-}
 _POS = re.compile(r"\((\d+),(\d+)\)")
 # префикс ошибки компиляции пробы: «[<расширение> ]<модуль>(строка,колонка): »
 _COMPILE_PREFIX = re.compile(r"^(?:\S+ )?\S+?\(\d+,\d+\):\s*")
@@ -407,44 +402,6 @@ def uncovered(plan, run):
             for r in (run or {}).get("results", []) if r["kind"] == "uncovered"]
 
 
-def checked_count(static, run, designer=None):
-    probes = sum(1 for r in (run or {}).get("results", []) if r["outcome"] not in ("skipped",))
-    st = static or {}
-    analyzer_checks = sum(
-        info.get("modules", 0) for name, info in st.get("analyzerInfo", {}).items()
-        if name in ("bslls", "bsl-analyzer") and isinstance(info, dict)
-        and not any(info.get(key) for key in ("skipped", "off", "error")))
-    ext = (run or {}).get("extCheck") or {}
-    coverage = ext.get("coverage")
-    ext_checks = (sum(bool(i.get("module") and i.get("contexts")) for i in coverage)
-                  if coverage is not None else len(ext.get("modules") or ()) * bool(ext.get("contexts")))
-    return probes + len(st.get("checked", [])) + analyzer_checks + ext_checks + int(bool((designer or {}).get("ran")))
-
-
-def verdict(plan, findings, static, run, infra_errors, designer=None, missing=(), blocked=()):
-    has_input = any(plan.get(key) for key in ("modules", "queries", "scenarios", "smoke",
-                                             "removedModules", "metadata"))
-    if infra_errors:
-        return 2, "сбой инфраструктуры"
-    if any(f["severity"] == "error" for f in findings):
-        return 1, "есть ошибки — не отправлять"
-    if blocked:
-        code = blocked[0].get("reasonCode")
-        return 2, BLOCKING_VERDICTS.get(code, "пробы исполнения не выполнялись: база не готова")
-    if has_input and checked_count(static, run, designer) == 0:
-        text = "ничего не проверено"
-        if missing:
-            text += "; не покрыто обязательное: " + ", ".join(missing)
-        return 2, text
-    if missing:
-        return 2, "не покрыто обязательное: " + ", ".join(missing)
-    if not has_input and not plan["removedModules"] and not plan["metadata"]:
-        if plan.get("removedExtension"):
-            return 0, "расширение удалено целиком, проверено по деревьям Git"
-        return 0, "нечего проверять"
-    return 0, "можно отправлять"
-
-
 def missing_required(plan, closes, uncovered_, not_checked_=(), run=None):
     """Обязательные контексты (`environment.requiredContexts`) без покрытия. Порядок — как в настройке.
 
@@ -545,12 +502,11 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
     closes = designer_closes(designer)
     not_checked_ = [{**i, "reasonCode": i.get("reasonCode") or reasons.classify(i.get("reason"))}
                     for i in static_.get("notChecked", []) + run_.get("notChecked", []) + not_checked(plan, run)]
-    not_checked_.extend(verification.bslls_gaps(plan, static_))
+    bslls_gaps = verification.bslls_gaps(plan, static_)
+    not_checked_.extend(bslls_gaps)
     not_checked_.extend(verification.bsla_gaps(plan, static_))
     uncovered_ = uncovered(plan, run)
     missing = [] if bad else missing_required(plan, closes, uncovered_, not_checked_, run_)
-    blocked = [i for i in not_checked_ if i.get("reasonCode") in reasons.BLOCKING_CODES]
-    code, text = verdict(plan, findings, static, run, infra, designer, missing, blocked)
     an_info = static_.get("analyzerInfo") or {}
     bslls_error = an_info.get("error")
     an_name = "BSL LS" if an_info.get("analyzer", "bslls") == "bslls" else \
@@ -585,7 +541,7 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
         return closes(needs) if not contexts else all(closes(needs, ctx) for ctx in contexts)
 
     closed = sum(1 for i in not_checked_ + uncovered_ if closes_item(i))
-    summary = {**model.header("summary"), "code": code, "verdict": text, "base": plan["base"], "head": plan["head"],
+    summary = {**model.header("summary"), "base": plan["base"], "head": plan["head"],
                "modules": len(plan["modules"]), "queries": len(plan["queries"]),
                "findings": findings,
                "notChecked": [i for i in not_checked_ if not closes_item(i)],
@@ -598,16 +554,21 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
                                "control": designer_.get("control"), "baseline": designer_.get("baseline"),
                                "known": designer_.get("known", 0), "fixed": designer_.get("fixed", 0),
                                "new": len(designer_.get("findings", [])), "closed": closed}
-    if plan.get("strictCI") and any(plan.get(k) for k in (
-        "modules", "queries", "metadata", "removedModules", "smoke", "scenarios"
-    )):
+    if plan.get("strictCI") and decision.has_inputs(plan):
         for name, step in (("static", static), ("run", run)):
             if step is None:
                 summary["notChecked"].append({"what": name, "reason": "нет результата шага для этого плана"})
-    if plan.get("requireBslls") and verification.bslls_gaps(plan, static_) and summary["code"] == 0:
-        summary.update(code=2, verdict="неполное покрытие обязательной проверки BSL LS")
-    if plan.get("strictCI") and summary["code"] == 0 and (summary["notChecked"] or summary["uncovered"]):
-        summary.update(code=2, verdict="неполное покрытие обязательной проверки CI")
+    if admission := run_.get("dbAdmission"):
+        summary["dbAdmission"] = admission
+    # Для прежних run.v1 без dbAdmission сохраняем явные коды пропусков.
+    blocked = {i["reasonCode"] for i in run_.get("notChecked", [])
+               if i.get("reasonCode") in decision.BLOCKING_VERDICTS}
+    if admission and admission.get("reasonCode"):
+        blocked.add(admission["reasonCode"])
+    summary["code"], summary["verdict"] = verdict(
+        plan, findings, static, run, infra, designer, missing, blocked,
+        bslls_gap=bool(plan.get("requireBslls") and bslls_gaps),
+        incomplete=bool(summary["notChecked"] or summary["uncovered"]))
     return summary
 
 

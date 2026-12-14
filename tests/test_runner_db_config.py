@@ -13,6 +13,7 @@ from otk_1c.probes.platform import ConfigOps
 from otk_1c.probes.revision import RevisionState
 
 BIN = "C:/Program Files/1cv8/8.5.1.1529/bin"
+RUNTIME = ("probes-server", "probes-client", "queries", "scenarios", "smoke")
 MODULE = "CommonModules/М/Ext/Module.bsl"
 
 
@@ -62,7 +63,7 @@ class DbConfigTest(unittest.TestCase):
                                        if matches == "unknown" else [])
         with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: changed), \
                 mock.patch("otk_1c.gate.runner.revision.revision_state", lambda *args: state):
-            note = runner._apply_db_config(ctx, session)
+            note = runner._apply_db_config(ctx, session, RUNTIME)
         return ctx, note
 
     def test_applied(self):
@@ -98,11 +99,11 @@ class DbConfigTest(unittest.TestCase):
                     if applied is False and matches == "present":
                         self.assertIsNone(note)
                         self.assertEqual(ctx.gate.not_checked, [])
-                        self.assertTrue(all(ctx.gate.enabled(n) for n in runner.RUNTIME))
+                        self.assertTrue(all(ctx.gate.enabled(n) for n in RUNTIME))
                         continue
                     self.assertIsNotNone(note)
-                    self.assertEqual({n["check"] for n in ctx.gate.not_checked}, set(runner.RUNTIME))
-                    self.assertFalse(any(ctx.gate.enabled(n) for n in runner.RUNTIME))
+                    self.assertEqual({n["check"] for n in ctx.gate.not_checked}, set(RUNTIME))
+                    self.assertFalse(any(ctx.gate.enabled(n) for n in RUNTIME))
                     reasons = [n["reason"] for n in ctx.gate.not_checked]
                     if matches == "mismatch":
                         self.assertTrue(all("база не содержит редакцию проекта" in r for r in reasons))
@@ -135,7 +136,7 @@ class DbConfigTest(unittest.TestCase):
 
         with mock.patch("otk_1c.gate.runner.revision.revision_state", fake_revision), \
                 mock.patch("otk_1c.gate.runner.db_config_changed", fake_changed):
-            note = runner._apply_db_config(ctx, session=object())
+            note = runner._apply_db_config(ctx, session=object(), runtime=RUNTIME)
         self.assertIsNone(note)
         self.assertEqual(events, ["revision", "com"])
 
@@ -175,10 +176,10 @@ class DbConfigTest(unittest.TestCase):
         with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
                 mock.patch("otk_1c.gate.runner.revision.revision_state",
                            side_effect=AssertionError("revision_state не должен вызываться для --vendor")):
-            note = runner._apply_db_config(ctx, session=object())
+            note = runner._apply_db_config(ctx, session=object(), runtime=RUNTIME)
         self.assertIsNone(note)
         self.assertEqual(ctx.gate.not_checked, [])
-        self.assertTrue(all(ctx.gate.enabled(n) for n in runner.RUNTIME))
+        self.assertTrue(all(ctx.gate.enabled(n) for n in RUNTIME))
         self.assertEqual(ctx.platform.calls, ["unlock"])
 
     def test_report_base_block_is_code_2_and_applied_is_0(self):
@@ -218,7 +219,7 @@ class DbConfigTest(unittest.TestCase):
                 mock.patch("otk_1c.gate.runner.revision.revision_state",
                            side_effect=InfraError("база занята", code="ib-busy")):
             with self.assertRaises(InfraError) as raised:
-                runner._apply_db_config(ctx, session=object())
+                runner._apply_db_config(ctx, session=object(), runtime=RUNTIME)
         self.assertEqual(raised.exception.code, "ib-busy")
         self.assertEqual(ctx.gate.not_checked, [])
 
@@ -227,7 +228,7 @@ class DbConfigTest(unittest.TestCase):
         with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
                 mock.patch("otk_1c.gate.runner.revision.revision_state",
                            lambda *args: RevisionState("present", compared=[MODULE], seconds=2.5)):
-            note = runner._apply_db_config(ctx, session=object())
+            note = runner._apply_db_config(ctx, session=object(), runtime=RUNTIME)
         self.assertIsNone(note)
         self.assertEqual(ctx.timings["revisionDump"], 2.5)
         self.assertIn("2.5 c", ctx.notes[-1])
@@ -273,7 +274,7 @@ class DbConfigTest(unittest.TestCase):
         with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
                 mock.patch("otk_1c.gate.runner.revision.revision_state",
                            lambda platform, root, *args: seen.append(root) or RevisionState("present")):
-            runner._apply_db_config(ctx, session=object())
+            runner._apply_db_config(ctx, session=object(), runtime=RUNTIME)
         self.assertEqual(seen, [ctx.source_root])
 
     def test_blocks_only_planned_checks(self):
@@ -302,7 +303,7 @@ class DbConfigTest(unittest.TestCase):
         """Сбой проверки применения (COM None) теперь тоже блокирует пробы исполнения."""
         ctx, note = self.apply(None, session=object(), matches="present")
         self.assertIn("COM", note)
-        self.assertFalse(any(ctx.gate.enabled(n) for n in runner.RUNTIME))
+        self.assertFalse(any(ctx.gate.enabled(n) for n in RUNTIME))
         self.assertTrue(ctx.gate.enabled("extcheck"))
 
     def test_working_base_run_only_dumps(self):
@@ -340,8 +341,11 @@ class DbConfigTest(unittest.TestCase):
             def restore(self):
                 return "рабочая база восстановлена"
 
-        with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
-                mock.patch("otk_1c.probes.executors.com.available", return_value=(True, "")):
+        # Для этой проверки важна выполнимая цель независимо от установки COM на машине; при расхождении
+        # редакции КонфигурацияИзменена() не вызывается вовсе.
+        with mock.patch("otk_1c.probes.executors.com.available", return_value=(True, "")), (
+            mock.patch("otk_1c.gate.runner.db_config_changed", side_effect=AssertionError("нет совпадения"))
+        ):
             runner._run(tmp, plan, cfg, tmp / "run", source, log=lambda *a: None, session=Session(platform),
                         gate=gate)
         designer_calls = [call for call in platform.calls if call != "unlock"]

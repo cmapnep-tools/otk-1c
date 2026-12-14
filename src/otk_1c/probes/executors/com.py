@@ -129,17 +129,27 @@ class Com:
     checks = ("probes-server", "queries")
     fallback = yaxunit.NAME
 
-    def select(self, ctx):
-        modules, gate = ctx.modules, ctx.gate
-        queries = [q for q in ctx.plan["queries"] if q["complete"]]
+    @staticmethod
+    def _targets(plan):
+        modules = plan["modules"]
+        queries = [q for q in plan["queries"] if q["complete"]]
         # внешнее соединение убрано из environment.contexts — локально не проверяется: COM не запускается,
         # модули только внешнего соединения остаются с пометкой collect «не покрыто этим прогоном»
-        ec_off = "ExternalConnection" not in ctx.plan["contextsAvailable"]
+        ec_off = "ExternalConnection" not in plan["contextsAvailable"]
         if ec_off:
             modules = [m for m in modules if m["contexts"] != ["ExternalConnection"]]
         # модуль внешнего соединения компилируется при подключении COM — отдельной пробы у него нет
         session = [m for m in modules if m["kind"] == "ExternalConnectionModule"]
         server = [m for m in modules if suitable(m) or m.get("needsPlainServerProbe")] + session
+        return modules, queries, ec_off, session, server
+
+    def execution_targets(self, plan):
+        _, queries, _, _, server = self._targets(plan)
+        return {"probes-server": bool(server), "queries": bool(queries)}
+
+    def select(self, ctx):
+        modules, queries, ec_off, session, server = self._targets(ctx.plan)
+        gate = ctx.gate
         progid = ctx.env.get("comConnector") or com_progid(ctx.platform.bin)
         ok, note = False, "COM отключён настройкой (environment.executors.server)"
         if ec_off:

@@ -110,9 +110,13 @@ class Scenarios:
     name = NAME
     checks = ("scenarios",)
 
+    def execution_targets(self, plan):
+        return {"scenarios": bool(plan.get("scenarios"))}
+
     def select(self, ctx):
-        return ctx.plan.get("scenarios") if ctx.plan.get("scenarios") and ctx.gate.ready("scenarios", ctx.have) \
-            else None
+        if self.execution_targets(ctx.plan)["scenarios"] and ctx.gate.ready("scenarios", ctx.have):
+            return ctx.plan["scenarios"]
+        return None
 
     def run(self, ctx, items):
         plan, run_dir, tree_root = ctx.plan, Path(ctx.run_dir), Path(ctx.tree_root)

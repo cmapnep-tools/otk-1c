@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -108,6 +109,40 @@ def launch(platform, ws, filters, timeout=600, stalled=None):
         if (m := ib_tools.CONFLICT.search(e)):
             raise ToolsConflict(m.group(1))
     return report, code, errors, out_text
+
+
+def application_changed(platform, run_dir, timeout=90):
+    """Отдельная серверная проба до любого пользовательского теста. Не входит в покрытие."""
+    token = uuid.uuid4().hex
+    ws = Path(run_dir) / ("admission-" + token)
+    ws.mkdir(parents=True)
+    name = f"0|{token}|Server"
+    pending = "OTK_PENDING_" + token
+    item = {"name": name, "context": CONTEXTS["Server"], "kind": "expr", "expect": "none",
+            "expr": f'Если КонфигурацияИзменена() Тогда ВызватьИсключение "{pending}"; КонецЕсли;'}
+    (ws / "yax-plan.json").write_text(json.dumps([item], ensure_ascii=False), encoding="utf-8")
+    try:
+        report, rc, _, _ = launch(platform, ws, {"extensions": [ib_tools.EXT]}, timeout)
+        if rc is None or rc not in (0, 1):
+            return None
+        status = (ws / "exit.txt").read_text(encoding="utf-8-sig").strip()
+        root = ET.parse(report).getroot()
+    except (OSError, UnicodeError, ET.ParseError, ToolsConflict):
+        return None
+    suites, cases = list(root.iter("testsuite")), list(root.iter("testcase"))
+    if len(suites) != 1 or len(cases) != 1:
+        return None
+    suite, case = suites[0], cases[0]
+    if (case not in suite or case.get("name") != name or case.get("context") != CONTEXTS["Server"]
+            or suite.get("tests") != "1" or suite.get("skipped") != "0" or suite.get("failures") != "0"
+            or suite.get("package") != ib_tools.EXT or suite.get("classname") != ib_tools.MODULE):
+        return None
+    if not len(case) and rc == 0 and status == "0" and suite.get("errors") == "0":
+        return False
+    if (status == "1" and suite.get("errors") == "1" and len(case) == 1 and case[0].tag == "error"
+            and (case[0].text or "").partition("\n")[0].strip() == pending):
+        return True
+    return None
 
 
 def form_error(errors, form):
@@ -288,12 +323,20 @@ class Probes:
     name = NAME
     checks = ("probes-client",)
 
-    def select(self, ctx):
-        modules = ctx.modules
+    @staticmethod
+    def _targets(plan):
+        modules = plan["modules"]
         # модуль внешнего соединения клиент не компилирует — его проверяет подключение COM
         session_start = any(m["probe"]["strategy"] == "session-start" and m["kind"] != "ExternalConnectionModule"
                             for m in modules)
-        work = build_items(modules, [], set(), ctx.plan["contextsAvailable"]) or session_start
+        work = build_items(modules, [], set(), plan["contextsAvailable"]) or session_start
+        return bool(work), session_start
+
+    def execution_targets(self, plan):
+        return {"probes-client": self._targets(plan)[0]}
+
+    def select(self, ctx):
+        work, session_start = self._targets(ctx.plan)
         if work and ctx.gate.ready("probes-client", ctx.have):
             return {"client": True, "sessionStart": session_start}
         return None
@@ -320,8 +363,15 @@ class Smoke:
     name = "smoke"
     checks = ("smoke",)
 
+    @staticmethod
+    def _forms(plan):
+        return plan.get("smoke", []) if "ThinClient" in plan["contextsAvailable"] else []
+
+    def execution_targets(self, plan):
+        return {"smoke": bool(self._forms(plan))}
+
     def select(self, ctx):
-        forms = ctx.plan.get("smoke", []) if "ThinClient" in ctx.plan["contextsAvailable"] else []
+        forms = self._forms(ctx.plan)
         return forms if forms and ctx.gate.ready("smoke", ctx.have) else None
 
     def run(self, ctx, items):

@@ -652,6 +652,9 @@ class ExtCheck:
     name = NAME
     checks = ("extcheck",)
 
+    def execution_targets(self, plan):
+        return {}  # Компиляция не исполняет конфигурацию БД.
+
     def select(self, ctx):
         return ctx.modules if ctx.modules and ctx.gate.ready("extcheck", ctx.have) else None
 

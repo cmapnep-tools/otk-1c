@@ -8,7 +8,6 @@ from _fs import rmtree_force
 from otk_1c.errors import InfraError
 from otk_1c.probes import revision
 from otk_1c.probes.platform import ConfigOps
-from otk_1c.sources.gitdiff import FileChange
 
 BOM = b"\xef\xbb\xbf"
 MODULE = "CommonModules/М/Ext/Module.bsl"
@@ -205,14 +204,13 @@ class RevisionTest(unittest.TestCase):
         self.assertEqual(state.compared, [MODULE])
         self.assertIn("метаданные не сравниваются", state.unchecked[0]["reason"])
 
-    def test_git_plan_uses_gitdiff(self):
-        change = FileChange("M", "src/cf/" + MODULE)
+    def test_git_plan_uses_collected_changes(self):
         put(self.src / MODULE, "код\n")
-        with mock.patch("otk_1c.probes.revision.gitdiff.changes", return_value=[change]) as changes:
-            state, _ = self.check(make_plan([(MODULE, "M")], head_dir=False), {MODULE: "код\n"})
-        self.assertEqual(state.status, "present")
-        changes.assert_called_once()
-        self.assertEqual(changes.call_args.args[1:], ("a", "b", "src/cf/"))
+        plan = make_plan([(MODULE, "M")], head_dir=False)
+        plan["modules"].append({"path": "dependent.bsl", "reason": "dependent"})
+        with mock.patch("otk_1c.sources.gitdiff.changes", side_effect=AssertionError("second diff")):
+            state, _ = self.check(plan, {MODULE: "код\n"})
+        self.assertEqual((state.status, state.compared), ("present", [MODULE]))
 
 
 if __name__ == "__main__":
