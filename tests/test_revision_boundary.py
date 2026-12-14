@@ -23,6 +23,10 @@ PARENT_CATALOG = ('<MetaDataObject><Catalog><Properties><Name>НетТакого
                   '</MetaDataObject>')
 PARENT_NEWER_CONFIG = ('<MetaDataObject version="2.23"><Configuration><Properties>'
                        '<ScriptVariant>Russian</ScriptVariant></Properties></Configuration></MetaDataObject>')
+EC_FLAGS = ('<CommonModule><Properties><Global>false</Global><ClientManagedApplication>false</ClientManagedApplication>'
+            '<Server>false</Server><ExternalConnection>true</ExternalConnection>'
+            '<ClientOrdinaryApplication>false</ClientOrdinaryApplication><ServerCall>false</ServerCall>'
+            '<Privileged>false</Privileged></Properties></CommonModule>')
 
 
 def module(path, kind, strategy, contexts, **extra):
@@ -36,7 +40,8 @@ def module(path, kind, strategy, contexts, **extra):
 class RevisionBoundaryTest(unittest.TestCase):
     def gate_run(self, *, parent=False, name="probes-server", mode="auto", rc=0, broken=False,
                  db_matches_source=False, form=False, query=False, contexts=None, yaxunit=None,
-                 parent_config=None, parent_files=None):
+                 parent_config=None, parent_files=None, ec_only=False, root_ec=False,
+                 server_mode=None, com_available=True, real_com_run=False):
         tmp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(tmp_dir.cleanup)
         tmp = Path(tmp_dir.name).resolve()
@@ -49,7 +54,14 @@ class RevisionBoundaryTest(unittest.TestCase):
             text = BASE_MODULE.replace("А = 1;", "А = Справочники.НетТакогоСправочника.ПустаяСсылка();")
         elif query:
             text = BASE_MODULE.replace("А = 1;", 'Т = "ВЫБРАТЬ 1 КАК П";')
-        fill(new, text)
+        fill(new, BASE_MODULE if root_ec else text)
+        if ec_only:
+            for d in (old, new):
+                write(d, "CommonModules/М.xml", EC_FLAGS)
+        if root_ec:
+            for d, code in ((old, "Процедура К()\n\tА = 1;\nКонецПроцедуры\n"),
+                            (new, "Процедура К()\n\tА = 2;\nКонецПроцедуры\n")):
+                write(d, "Ext/ExternalConnectionModule.bsl", code)
         if form:
             for d, code in ((old, FORM_OLD), (new, FORM_NEW)):
                 write(d, "CommonForms/Ф.xml", FORM_XML)
@@ -66,8 +78,14 @@ class RevisionBoundaryTest(unittest.TestCase):
         cfg["checks"]["extcheck"] = "auto" if rc else "off"
         if contexts is not None:
             cfg["environment"]["contexts"] = contexts
-        if yaxunit is not None:
+        if yaxunit is True:
+            cfe = tmp / "YAxUnit.cfe"
+            cfe.write_text("")
+            cfg["environment"]["yaxunit"] = str(cfe)
+        elif yaxunit is not None:
             cfg["environment"]["yaxunit"] = yaxunit
+        if server_mode is not None:
+            cfg["environment"]["executors"] = {"server": server_mode}
         if parent_config is not None:
             parent_root = tmp / "parent"
             write(parent_root, "Configuration.xml", parent_config)
@@ -83,24 +101,29 @@ class RevisionBoundaryTest(unittest.TestCase):
         dump = new if db_matches_source else old
         platform = Platform(rc=rc, files={MODULE: (dump / MODULE).read_bytes()})
         changed_calls = []
+        probe = mock.Mock()
+        orig_run = com.Com.run
 
         def fake_changed(platform, progid):
             changed_calls.append(progid)
             return False
 
+        def fake_com_run(self, ctx, items):
+            probe.called = True
+            if real_com_run:
+                return orig_run(self, ctx, items)
+            return (
+                [{"executor": "com", "kind": "probe", "module": MODULE, "owner": "М",
+                  "context": "ExternalConnection", "outcome": "ok", "message": "", "line": None}],
+                None,
+            )
+
         with (
             mock.patch.object(runner, "Platform", return_value=platform),
             mock.patch.object(runner, "db_config_changed", fake_changed),
-            mock.patch.object(com, "available", return_value=(True, "")),
-            mock.patch.object(
-                com.Com,
-                "run",
-                return_value=(
-                    [{"executor": "com", "kind": "probe", "module": MODULE, "owner": "М",
-                      "context": "ExternalConnection", "outcome": "ok", "message": "", "line": None}],
-                    None,
-                ),
-            ) as probe,
+            mock.patch.object(com, "available",
+                              return_value=(True, "") if com_available else (False, "COM недоступен (тест)")),
+            mock.patch.object(com.Com, "run", fake_com_run),
         ):
             res = pipeline.gate_run(repo, cfg, tmp / "run",
                                     pipeline.GateOptions(head_dir=new, base_dir=old), log=lambda *x: None)
@@ -192,6 +215,28 @@ class RevisionBoundaryTest(unittest.TestCase):
                         self.assertIn("no-yaxunit", [i.get("reasonCode") for i in res["infra"]])
                         self.assertEqual(res["notChecked"], [])
 
+    def test_com_only_targets_skipped_by_yaxunit(self):
+        """COM-only цель (EC-модуль / suitable с contexts == ["ExternalConnection"]) не исполняет YAxUnit:
+        сверка и КонфигурацияИзменена() не вызываются, остаётся штатный skipped без блокировки."""
+        for case, opts in (("ec-common", {"ec_only": True}), ("ec-root-module", {"root_ec": True})):
+            for mode in ("auto", "on"):
+                for label, setup in (
+                    ("server-yaxunit", {"server_mode": "yaxunit", "yaxunit": True}),
+                    ("auto-com-missing", {"server_mode": "auto", "yaxunit": True, "com_available": False}),
+                ):
+                    with self.subTest(case=case, mode=mode, setup=label):
+                        res, _, calls, changed = self.gate_run(
+                            mode=mode, real_com_run=True, **opts, **setup)
+                        self.assertNotIn("/DumpConfigToFiles", calls)
+                        self.assertEqual(changed, [])
+                        reasons = [i.get("reasonCode") for i in res["notChecked"] + res["infra"]]
+                        for bad in ("revision-missing", "base-not-applied", "base-check-failed"):
+                            self.assertNotIn(bad, reasons)
+                        skipped = [i for i in res["notChecked"]
+                                   if "[com/ExternalConnection]" in str(i.get("what", ""))]
+                        self.assertTrue(skipped, res["notChecked"])
+                        self.assertTrue(all("теряется" in i["reason"] for i in skipped), skipped)
+
     def test_vendor_without_dependencies_skips_db_check(self):
         """--vendor в рабочей базе: без зависимостей у целей сверка и КонфигурацияИзменена() не вызываются."""
         for name, plan_extra in (
@@ -245,6 +290,57 @@ class RevisionBoundaryTest(unittest.TestCase):
                     else:
                         self.assertIn("no-yaxunit", [i.get("reasonCode") for i in gate.infra])
                         self.assertEqual(gate.not_checked, [])
+
+    def test_vendor_ec_only_with_yaxunit_skips_base_check(self):
+        """--vendor --connection: COM-only цель при server = "yaxunit" и auto без COM не получает base-not-applied."""
+        for server in ("yaxunit", "auto"):
+            for mode in ("auto", "on"):
+                with self.subTest(server=server, mode=mode):
+                    tmp_dir = tempfile.TemporaryDirectory()
+                    self.addCleanup(tmp_dir.cleanup)
+                    tmp = Path(tmp_dir.name).resolve()
+                    cfe = tmp / "YAxUnit.cfe"
+                    cfe.write_text("")
+                    platform = Platform()
+                    plan = {
+                        "source": ".", "sourceFormat": "designer-xml", "base": "a", "head": "b",
+                        "headDir": str(tmp), "baseSha": None, "headSha": None,
+                        "modules": [module("ВС", "ExternalConnectionModule", "session-start",
+                                           ["ExternalConnection"])],
+                        "queries": [], "scenarios": [], "smoke": [], "forms": [], "removedModules": [],
+                        "metadata": [], "requiredContexts": [],
+                        "contextsAvailable": ["Server", "ThinClient", "ExternalConnection"],
+                        "vendor": {"changed": 1},
+                    }
+                    cfg = {"environment": {"connection": "/Fбаза", "comConnector": "V85.COMConnector",
+                                           "yaxunit": str(cfe), "executors": {"server": server}},
+                           "project": {}, "checks": {n: "off" for n in checks.BY_NAME}}
+                    cfg["checks"]["probes-server"] = mode
+                    gate = checks.Gate(cfg)
+                    changed_calls = []
+
+                    class Session:
+                        pass
+                    session = Session()
+                    session.platform = platform
+
+                    def fake_changed(*args, _calls=changed_calls):
+                        _calls.append(args)
+                        return None
+
+                    with (
+                        mock.patch.object(runner, "db_config_changed", fake_changed),
+                        mock.patch.object(com, "available", return_value=(False, "COM недоступен (тест)")),
+                    ):
+                        out = runner._run(tmp, plan, cfg, tmp / "run", tmp, log=lambda *a: None,
+                                          session=session, gate=gate)
+                    self.assertEqual(changed_calls, [])
+                    self.assertEqual(platform.calls, ["unlock"])
+                    reasons = [i.get("reasonCode") for i in gate.not_checked + gate.infra]
+                    for bad in ("revision-missing", "base-not-applied", "base-check-failed"):
+                        self.assertNotIn(bad, reasons)
+                    self.assertTrue(any(r.get("outcome") == "skipped" and r.get("context") == "ExternalConnection"
+                                        for r in out["results"]), out["results"])
 
     def test_main_config_parent_format_ignored(self):
         """Основная конфигурация: формат проверяется по source_root, а не по parent."""
@@ -325,6 +421,30 @@ class RuntimeTargetsTest(unittest.TestCase):
         self.assertEqual(calls, [])
         smoke = self.base_plan(smoke=[{"path": "Форма/Form.xml", "form": "Форма"}])
         self.assertEqual(runner.runtime_targets(smoke, gate, env={}, have={"ib": True, "yaxunit": False}), [])
+
+    def test_server_capabilities(self):
+        """COM-only модули исполняет только COM, needsPlainServerProbe — YAxUnit, остальные — COM или YAxUnit."""
+        gate = checks.Gate({"checks": {}})
+        ec_module = self.base_plan(modules=[
+            module("ВС", "ExternalConnectionModule", "session-start", ["ExternalConnection"])])
+        ec_common = self.base_plan(modules=[
+            module("ТолькоВС", "CommonModule", "missing-method", ["ExternalConnection"])])
+        for plan in (ec_module, ec_common):
+            self.assertEqual(runner.runtime_targets(
+                plan, gate, env={}, have={"ib": True, "yaxunit": True}, com_check=lambda: False), [])
+            self.assertEqual(runner.runtime_targets(
+                plan, gate, env={}, have={"ib": True, "yaxunit": True}, com_check=lambda: True),
+                ["probes-server"])
+            self.assertEqual(runner.runtime_targets(
+                plan, gate, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True},
+                com_check=lambda: True), [])
+        plain = self.base_plan(modules=[
+            module("Плоский", "CommonModule", "none", ["Server"], needsPlainServerProbe=True)])
+        self.assertEqual(runner.runtime_targets(
+            plain, gate, env={}, have={"ib": True, "yaxunit": False}, com_check=lambda: True), [])
+        self.assertEqual(runner.runtime_targets(
+            plain, gate, env={}, have={"ib": True, "yaxunit": True}, com_check=lambda: True),
+            ["probes-server"])
 
 
 if __name__ == "__main__":

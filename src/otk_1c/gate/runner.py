@@ -159,8 +159,19 @@ def runtime_targets(plan, gate, env=None, platform=None, have=None, com_check=No
     ec_off = "ExternalConnection" not in available
     accessible = ([m for m in modules if m.get("contexts") != ["ExternalConnection"]]
                   if ec_off else modules)
-    server = any(com.suitable(m) or m.get("needsPlainServerProbe")
-                 or m.get("kind") == "ExternalConnectionModule" for m in accessible)
+
+    def com_capable(m):
+        """Модуль исполняет COM: suitable-модуль или модуль внешнего соединения (Com.select/Com.run)."""
+        return bool(com.suitable(m)) or m.get("kind") == "ExternalConnectionModule"
+
+    def yax_capable(m):
+        """Модуль исполняет YAxUnit: needsPlainServerProbe или suitable вне контекста только внешнего соединения."""
+        return bool(m.get("needsPlainServerProbe")) or (
+            bool(com.suitable(m)) and m.get("contexts") != ["ExternalConnection"])
+
+    server = any(com_capable(m) or yax_capable(m) for m in accessible)
+    com_server = any(com_capable(m) for m in accessible)
+    yax_server = any(yax_capable(m) for m in accessible)
     queries = any(q.get("complete") for q in plan.get("queries") or ())
     session_start = any((m.get("probe") or {}).get("strategy") == "session-start"
                         and m.get("kind") != "ExternalConnectionModule" for m in modules)
@@ -183,23 +194,26 @@ def runtime_targets(plan, gate, env=None, platform=None, have=None, com_check=No
     yaxunit_ok = bool(have.get("yaxunit"))
     enabled = {name: present[name] and gate.mode[name] != "off" for name in RUNTIME}
     # COM — по тем же условиям, что Com.select: внешнее соединение доступно, сервер не на YAxUnit и есть
-    # включённая цель probes-server/queries; проверяется, только когда от него зависит выполнение (YAxUnit нет)
+    # включённая цель probes-server/queries; проверяется, только когда от него зависит выполнимость цели
     server_auto = env.get("executors", {}).get("server", "auto") != "yaxunit"
     com_ok = bool(have.get("com"))
-    need_com = not ec_off and server_auto and (enabled["probes-server"] or enabled["queries"])
-    if need_com and not yaxunit_ok and not com_ok:
+    need_com = not ec_off and server_auto and (
+        (enabled["probes-server"] and com_server and not (yaxunit_ok and yax_server))
+        or (enabled["queries"] and queries and not yaxunit_ok))
+    if need_com and not com_ok:
         if com_check is not None:
             com_ok = bool(com_check())
         elif platform is not None and env:
             progid = env.get("comConnector") or com_progid(platform.bin)
             com_ok = bool(com.available(progid)[0])
     com_exec = server_auto and not ec_off and com_ok
-    server_ok = ib_ok and (yaxunit_ok or com_exec)
+    server_ok = ib_ok and ((com_exec and com_server) or (yaxunit_ok and yax_server))
+    queries_ok = ib_ok and (yaxunit_ok or com_exec)
     yax_ok = ib_ok and yaxunit_ok
     possible = {
         "probes-server": enabled["probes-server"] and server_ok,
         "probes-client": enabled["probes-client"] and yax_ok,
-        "queries": enabled["queries"] and server_ok,
+        "queries": enabled["queries"] and queries_ok,
         "scenarios": enabled["scenarios"] and yax_ok,
         "smoke": enabled["smoke"] and yax_ok,
     }
@@ -288,7 +302,8 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
     source_root = Path(tree_root) / plan["source"]
     parent_root = (Path(repo) / parent).resolve() if parent else None
     # parent (основная конфигурация) нужен только расширению; у основной конфигурации проверяется source_root
-    config_root = (parent_root if extension else None) or source_root
+    uses_parent = bool(extension and parent_root)
+    config_root = parent_root if uses_parent else source_root
     # выгрузка новее платформы не загрузится («Неизвестная версия формата»): сказать это до сборки копии ИБ
     ib_tools.require_format(config_root, getattr(platform, "bin", None))
 
@@ -307,7 +322,7 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
     ctx = executors.RunContext(
         repo, plan, cfg, run_dir, tree_root, config_root, platform, gate or checks.Gate(cfg),
         install=lambda renames: install_tools(session, platform, run_dir, env, config_root, renames),
-        session=session, log=log, designer_dump=None if parent else b.get("dump"))
+        session=session, log=log, designer_dump=None if uses_parent else b.get("dump"))
     ctx.timings["build"] = round(time.time() - t, 1)
     if "ibDump" in b:                     # модули EDT без экспорта
         ctx.timings["ibDump"] = b["ibDump"]

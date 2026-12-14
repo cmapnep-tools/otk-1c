@@ -484,6 +484,27 @@ class GateDesignerTest(unittest.TestCase):
         self.assertFalse(d["ran"])
         self.assertIn("без разобранных ошибок", d["infra"][0]["message"])
 
+    def test_main_config_parent_does_not_change_modes(self):
+        """Режимы /CheckModules основной конфигурации — по её выгрузке, parent влияет только на расширение."""
+        (self.tmp / "src" / "Configuration.xml").write_text(
+            "<MetaDataObject><Configuration><Properties>"
+            "<DefaultRunMode>OrdinaryApplication</DefaultRunMode>"
+            "</Properties></Configuration></MetaDataObject>", encoding="utf-8")
+        parent = self.tmp / "parent"
+        parent.mkdir()
+        (parent / "Configuration.xml").write_text(
+            "<MetaDataObject><Configuration><Properties>"
+            "<DefaultRunMode>ManagedApplication</DefaultRunMode>"
+            "</Properties></Configuration></MetaDataObject>", encoding="utf-8")
+        (self.tmp / "run").mkdir()
+        cfg = {"environment": {"ib": str(self.tmp / "ib")},
+               "project": {"source": "src", "parent": "parent"}}
+        p = Platform2({})
+        main = self.step(p, cfg=cfg)
+        self.assertIn(designer_check.ORDINARY, main["modes"])
+        ext = self.step(p, cfg={**cfg, "project": {**cfg["project"], "extension": "Расш"}})
+        self.assertNotIn(designer_check.ORDINARY, ext["modes"])
+
     def test_working_base_and_no_ib(self):
         (self.tmp / "run").mkdir()
         d = self.step(Platform2({}), cfg={**self.cfg, "environment": {"connection": "Srvr=x"}})

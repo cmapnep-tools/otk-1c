@@ -271,8 +271,10 @@ def designer_step(repo: Path, cfg: dict, run_dir: Path, plan: dict, built: bool,
         tree = workspace.tree_root(repo, plan, run_dir)
         dump = Path(tree) / src
         platform = Platform(env, Path(run_dir))
-        # режимы — до сборки: ошибка настройки не должна стоить загрузки в копию
-        out["modes"] = designer_check.modes_of(cfg, config.parent_dir(repo, cfg) or dump)
+        # режимы — до сборки: ошибка настройки не должна стоить загрузки в копию; parent (основная
+        # конфигурация расширения) задаёт режимы только у расширения, у основной конфигурации — своя выгрузка
+        parent = config.parent_dir(repo, cfg) if ext else None
+        out["modes"] = designer_check.modes_of(cfg, parent or dump)
         if not built:
             t = time.time()
             try:
