@@ -97,12 +97,19 @@ def _merge(base: Config, extra: Config) -> Config:
 def parent_dir(repo: str | Path, cfg: Config, override: str | None = None) -> Path | None:
     """Каталог основной конфигурации (project.parent или --parent) или None. Нет файла конфигурации — InfraError
     с понятной причиной: у адаптеров выгрузка типовой часто лежит вне git (ссылка в основном клоне), и в
-    рабочем дереве git worktree её нет."""
-    parent = override or cfg["project"].get("parent")
-    if not parent:
-        return None
-    # из otk.toml — от корня проекта; --parent уже абсолютный
-    path = layout.source_root((Path(repo) / parent).resolve())
+    рабочем дереве git worktree её нет. override (--parent) — путь от текущего каталога, как остальные ключи
+    CLI; project.parent из otk.toml — от корня проекта."""
+    project = cfg.get("project") or {}
+    parent: Any
+    if override:
+        parent = override
+        base = Path(override).resolve()
+    else:
+        parent = project.get("parent")
+        if not parent:
+            return None
+        base = (Path(repo) / parent).resolve()
+    path = layout.source_root(base)
     if layout.detect(path) is None:
         raise InfraError(f"parent = {parent}: нет файла конфигурации ({path}) — выгрузка основной конфигурации "
                          "не найдена; создайте каталог или ссылку на выгрузку типовой "

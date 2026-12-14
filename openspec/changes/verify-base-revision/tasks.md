@@ -119,3 +119,19 @@
 - [x] 8.4 Некритичное: гонка между `stat` и `open` в `_file_hash` отмечена в отчёте (не чинилась).
 - [x] 8.5 Документация RU/EN, OpenSpec, CHANGELOG; тесты, `test_review82.py`, ruff, mypy, openspec validate,
   полный unittest.
+
+## 9. Ревью 73e38e3: один разрешённый родитель для проверки и исполнения, относительный --parent
+
+- [x] 9.1 `sources/changes.py`, `gate/runner.py`, `gate/pipeline.py`, `config.py`: `verify_plan_inputs(repo, plan,
+  parent=...)` сверяет `parentDir` плана с эффективным родителем запуска (`project.parent`/`--parent`) и
+  отклоняет с `input-changed` до `Platform`/`Session` и пробы: подмена пути A на B, план с родителем при запуске
+  без него, старый план без полей родителя при настроенном родителе. `runner.run`/`_run` и `static_step`
+  проверяют и используют один и тот же разрешённый каталог.
+- [x] 9.2 `config.py`, `cli.py`: относительный `--parent` разрешается от текущего каталога во всех командах (как
+  остальные пути CLI), `project.parent` — от корня проекта; `collect` с заданным, но несуществующим или
+  неразрешимым родителем завершается `no-parent`, а не молча без родителя.
+- [x] 9.3 Тесты через CLI: подмена пути A на B (`--parent` и `project.parent`), план без родителя при запуске без
+  него, старый план без parent-полей при настроенном `parent`, `static --plan` с чужим родителем; `collect
+  --parent` с `--repo` из другого каталога и отсутствующий/неразрешимый родитель.
+- [x] 9.4 Документация RU/EN, OpenSpec, CHANGELOG; тесты, `test_review82.py`, ruff, mypy, openspec validate,
+  полный unittest.

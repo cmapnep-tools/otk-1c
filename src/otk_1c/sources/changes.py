@@ -146,6 +146,43 @@ def current_changes(repo, plan: dict):
     return None if inputs is None else inputs[0]
 
 
+_PARENT_FIELDS = ("parentDir", "parentPaths", "parentInputDigest")
+_UNSET = object()
+
+
+def _same_dir(left, right) -> bool:
+    return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
+
+
+def _verify_parent_binding(plan: dict, parent) -> None:
+    """Привязка плана к каталогу основной конфигурации (родителя расширения) из настроек запуска: один и тот же
+    разрешённый каталог проверяется здесь и используется исполнением. План расширения без полей родителя при
+    настроенном родителе (старый план), план без родителя при настроенном родителе и наоборот отклоняются
+    до открытия базы и проб — иначе пробы пошли бы по чужой основной конфигурации."""
+    fields = [key for key in _PARENT_FIELDS if key in plan]
+    expected = plan.get("parentDir")
+    if parent is None:
+        if expected is not None:
+            raise InfraError(f"план собран с основной конфигурацией ({expected}), а запуск без основной "
+                             "конфигурации: пересчитайте план (otk collect) или запустите gate",
+                             code="input-changed")
+        if fields:
+            raise InfraError("план сохранён без отпечатка входов основной конфигурации: пересчитайте план "
+                             "(otk collect)", code="input-changed")
+        return
+    if not fields:
+        raise InfraError("план сохранён без отпечатка входов основной конфигурации, а запуск с основной "
+                         f"конфигурацией ({parent}): пересчитайте план (otk collect) или запустите gate",
+                         code="input-changed")
+    if not isinstance(expected, str) or not expected:
+        raise InfraError("план сохранён без отпечатка входов основной конфигурации: пересчитайте план "
+                         "(otk collect)", code="input-changed")
+    if not _same_dir(expected, parent):
+        raise InfraError(f"входы основной конфигурации: каталог запуска {parent} не совпадает с parentDir плана "
+                         f"({expected}) — пересчитайте план (otk collect) или запустите gate",
+                         code="input-changed")
+
+
 def _verify_parent_inputs(plan: dict) -> None:
     """Сверка прочитанных collect входов основной конфигурации (родителя расширения) с её текущим состоянием.
     Снимок parent, снятый gate (parentDigest), проверяет сам gate; для отдельного плана collect входы родителя
@@ -176,11 +213,14 @@ def _verify_parent_inputs(plan: dict) -> None:
                          code="input-changed")
 
 
-def verify_plan_inputs(repo, plan: dict) -> None:
+def verify_plan_inputs(repo, plan: dict, *, parent=_UNSET) -> None:
     """Сверка входов сохранённого плана с текущим состоянием: план, посчитанный по прежнему диффу (рабочее
     дерево git или каталоги «было»/«стало»), прежнему содержимому изменённых файлов или входов основной
     конфигурации (родителя расширения), не допускает проб по старому коду. План без отпечатка входов не
-    пропускается молча — нужно пересчитать collect."""
+    пропускается молча — нужно пересчитать collect. parent — разрешённый каталог основной конфигурации из
+    настроек запуска (None — её нет): он сверяется с привязкой плана и дальше используется исполнением."""
+    if parent is not _UNSET:
+        _verify_parent_binding(plan, parent)
     try:
         inputs = _current_inputs(repo, plan)
     except (gitdiff.GitError, OSError) as e:

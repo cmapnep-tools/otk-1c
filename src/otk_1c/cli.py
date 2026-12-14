@@ -142,11 +142,8 @@ def cmd_collect(a):
     source_dir = a.source or project["source"]
     env = cfg["environment"]
     head = gitdiff.WORKTREE if a.worktree else a.head
-    try:
-        # флаги заимствованных общих модулей; нет — не ошибка collect
-        parent = config.parent_dir(repo, cfg, getattr(a, "parent", None))
-    except InfraError:
-        parent = None
+    # флаги заимствованных общих модулей; заданный, но не найденный/недоступный родитель — ошибка, а не тишина
+    parent = config.parent_dir(repo, cfg, getattr(a, "parent", None))
     if a.dir:
         plan = collect_mod.collect_dirs(a.base_dir, a.dir, env["contexts"], env["ordinaryApplication"], parent,
                                         env.get("requiredContexts", ()))

@@ -59,8 +59,13 @@ so a nested directory with the same name (`src/src/...` with `source = src`) doe
 parent inputs it read (`parentDir`, `parentPaths`, `parentInputDigest`: the configuration file and adopted common
 module descriptions) — changing them (for example enabling `Server` in the parent) rejects the old plan with
 `input-changed` before opening the infobase or running probes; the `parent` snapshot of `gate` (`parentDigest`) is
-checked by `gate` itself. `gate --worktree` snapshots the working tree into a commit and does not depend on later
-edits.
+checked by `gate` itself. Verification and execution use one resolved parent directory: the effective
+`project.parent` (relative to the project root) or `--parent` (relative to the current directory) must match the
+plan's `parentDir`; switching path A to B, running a plan with a parent without one, or an old plan without parent
+fields when `parent` is configured is rejected with `input-changed` by `run --plan` and `static --plan` before
+opening the platform, session or infobase, asking to recompute `collect`/`gate`. A configured but missing or
+unresolvable parent is a `collect` error (`no-parent`), not a silent run without it. `gate --worktree` snapshots
+the working tree into a commit and does not depend on later edits.
 
 ## Command line only
 
@@ -70,7 +75,7 @@ OTK works from the downloaded directory (`otk.cmd` / `otk.sh` in the root, Pytho
 
 | Key | What |
 | --- | --- |
-| `--parent <выгрузка>` | XML dump of the main configuration (for an extension) — for all steps |
+| `--parent <выгрузка>` | XML dump of the main configuration (for an extension) — for all steps; relative to the current directory (`project.parent` in `otk.toml` — relative to the project root) |
 | `--extension <имя>` | extension name; by default — from Configuration.xml of the dump (an extension is recognized automatically) |
 | `--ib <каталог>` | your own file infobase copy (OTK changes it); OTK does **not** create the copy itself |
 | `--connection "/F…"` | or a production infobase: after the check it is returned to its previous state |

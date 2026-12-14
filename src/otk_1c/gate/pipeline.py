@@ -20,6 +20,7 @@ from ..errors import InfraError
 from ..probes import build as build_mod, designer_check, edt, ext_evidence, ib_tools
 from ..probes.platform import Platform, find_platform, platform_version
 from ..sources import (
+    changes as changes_mod,
     checkout,
     gitdiff,
     index as index_mod,
@@ -112,6 +113,7 @@ def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_a
     lay = layout.get(plan.get("sourceFormat"))
     extension = bool(cfg["project"].get("extension"))
     parent_path = config.parent_dir(repo, cfg, parent_arg)
+    changes_mod.verify_plan_inputs(repo, plan, parent=parent_path)   # тот же parent, что и у исполнения
     # parent (основная конфигурация) — только для расширения; у основной конфигурации он не участвует в
     # статике, индексе, read_parent и анализаторах (как и в проверке формата в шаге run)
     parent = str(parent_path) if parent_path and extension else None
