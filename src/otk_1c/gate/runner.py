@@ -90,10 +90,20 @@ def check_names(plan, cfg):
             ib_tools.check_name(ext["name"], what="сценарное расширение")
 
 
+def _same_plan_run(run_dir, plan):
+    """Прежний run.json каталога прогона, если он записан для того же плана (поле plan — model.plan_id, как
+    в write и report.step_for), иначе None: чужой или битый результат не перезаписываем."""
+    try:
+        saved = json.loads((Path(run_dir) / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return saved if isinstance(saved, dict) and saved.get("plan") == model.plan_id(plan) else None
+
+
 def _reject_input_change(run_dir, out, gate, plan, error):
     """Отдельный run: входы разошлись с планом — записать отрицательный run.json вместо прежнего зелёного
     результата того же плана. Причины из out (например, restore-failed) сохраняются, к ним добавляется
-    input-changed: report увидит сбой и не примет старый результат за свежий."""
+    input-changed без дублей: report увидит сбой и не примет старый результат за свежий."""
     invalid = {**(out or {}), "infra": list((out or {}).get("infra") or [])}
     if not any(isinstance(item, dict) and item.get("reasonCode") == "input-changed" for item in invalid["infra"]):
         invalid["infra"].append({"message": str(error), "reasonCode": "input-changed"})
@@ -112,8 +122,12 @@ def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None, 
         parent_root = config.parent_dir(repo, cfg)       # один разрешённый каталог для сверки и исполнения
         changes_mod.verify_plan_inputs(repo, plan, parent=parent_root)
     except InfraError as e:
-        if not defer_verify and e.code == "input-changed" and (Path(run_dir) / "run.json").exists():
-            _reject_input_change(run_dir, None, gate, own, e)
+        if not defer_verify and e.code == "input-changed":
+            previous = _same_plan_run(run_dir, own)
+            if previous is not None:             # прежние причины (restore-failed и др.) не теряем
+                infra = previous.get("infra")
+                _reject_input_change(run_dir, {"infra": list(infra) if isinstance(infra, list) else []},
+                                     gate, own, e)
         raise
     plan = model.with_dependents(plan, static)       # run.json — с отпечатком плана collect
 

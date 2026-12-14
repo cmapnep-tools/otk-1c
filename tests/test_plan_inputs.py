@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from _fs import rmtree_force
-from otk_1c import checks, cli, config
+from otk_1c import checks, cli, config, model
 from otk_1c.errors import InfraError
 from otk_1c.gate import collect, pipeline, runner
 from otk_1c.sources import changes, gitdiff
@@ -788,6 +788,57 @@ class PlanInputsTest(unittest.TestCase):
         self.assertEqual(code, 2)
         infra = json.loads(out.getvalue())["summary"]["infra"]
         self.assertEqual({item["reasonCode"] for item in infra}, {"restore-failed", "input-changed"})
+
+        # Повторный run --plan с тем же устаревшим планом: начальная сверка отклоняет до открытия ИБ, но
+        # прежний restore-failed сохраняется, а input-changed не дублируется.
+        with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["run", "--repo", str(self.tmp), "--plan", str(run_dir / "otk.json")])
+        self.assertEqual(code, 2)
+        saved = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        codes = [item["reasonCode"] for item in saved["infra"]]
+        self.assertEqual(codes.count("input-changed"), 1)
+        self.assertEqual(set(codes), {"restore-failed", "input-changed"})
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["report", "--repo", str(self.tmp), "--run-dir", str(run_dir), "--json"])
+        self.assertEqual(code, 2)
+        infra = json.loads(out.getvalue())["summary"]["infra"]
+        codes = [item["reasonCode"] for item in infra]
+        self.assertEqual(codes.count("input-changed"), 1)
+        self.assertEqual(set(codes), {"restore-failed", "input-changed"})
+
+    def test_standalone_initial_reject_keeps_foreign_plan_result(self):
+        """Отказ run --plan B в общем каталоге не затирает run.json плана A: перезапись только своего плана."""
+        old_a, new_a = self.tmp / "foreign-old-a", self.tmp / "foreign-new-a"
+        fill_dirs(old_a, BASE_MODULE, B_MODULE)
+        fill_dirs(new_a, HEAD_MODULE, B_MODULE)
+        plan_a = collect.collect_dirs(old_a, new_a, ["Server"])
+        run_dir = self.tmp / "foreign-run"
+        run_dir.mkdir()
+        (run_dir / "otk.json").write_text(collect.dumps(plan_a), encoding="utf-8")
+        good = {**EMPTY_RUN, "results": [{
+            "executor": "com", "kind": "probe", "module": M_PATH, "owner": None, "context": "Server",
+            "outcome": "ok", "message": "", "line": None}]}
+        with mock.patch.object(runner, "_run", return_value=dict(good)):
+            runner.run(self.tmp, plan_a, self.cfg, run_dir, new_a, log=lambda _: None)
+        before = (run_dir / "run.json").read_bytes()
+
+        old_b, new_b = self.tmp / "foreign-old-b", self.tmp / "foreign-new-b"
+        fill_dirs(old_b, BASE_MODULE, B_MODULE)
+        fill_dirs(new_b, HEAD_MODULE, B_MODULE)
+        plan_b = collect.collect_dirs(old_b, new_b, ["Server"])
+        write(old_b, M_PATH, BASE_MODULE + "\n// changed")        # план B устарел до запуска
+        plan_b_path = run_dir / "b.json"
+        plan_b_path.write_text(collect.dumps(plan_b), encoding="utf-8")
+        with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["run", "--repo", str(self.tmp), "--plan", str(plan_b_path)])
+        self.assertEqual(code, 2)
+        self.assertIn("otk collect", err.getvalue())
+        self.assertEqual((run_dir / "run.json").read_bytes(), before)
+        saved = json.loads(before.decode("utf-8"))
+        self.assertEqual(saved["plan"], model.plan_id(plan_a))
+        self.assertNotIn("input-changed", [item.get("reasonCode") for item in saved["infra"]])
 
     def test_standalone_parent_disappears_during_run_is_input_changed(self):
         """Исчезновение родителя во время отдельного run даёт input-changed, а не no-parent: финальная сверка
