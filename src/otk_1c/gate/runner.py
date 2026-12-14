@@ -166,41 +166,53 @@ def db_config_changed(platform, progid):
 def _apply_db_config(ctx, session):
     """Без загрузки ОТК (--vendor, рабочая база без loadProject) основную конфигурацию мог изменить разработчик, не
     обновив БД. Копия ИБ — /UpdateDBCfg (и когда проверить не удалось); рабочая база не меняется — перед пробами
-    исполнения сверяется, что база содержит редакцию проекта (revision_state) и что основная конфигурация к ней
-    применена (КонфигурацияИзменена), иначе пробы исполнения «не проверено». Возвращает примечание или None."""
+    исполнения сверяется изменённый набор редакции проекта (revision_state, кроме --vendor) и что основная
+    конфигурация к ней применена (КонфигурацияИзменена), иначе пробы исполнения «не проверено». Возвращает
+    примечание или None."""
     platform = ctx.platform
     platform.unlock()
-    changed = db_config_changed(platform, ctx.env.get("comConnector") or com_progid(platform.bin))
-    if session:
-        state = revision.revision_state(platform, ctx.config_root, ctx.plan, ctx.repo, ctx.run_dir)
-        if changed is False and state.status == "present":
+    progid = ctx.env.get("comConnector") or com_progid(platform.bin)
+    if not session:
+        changed = db_config_changed(platform, progid)
+        if changed is False:
             return None
-        if state.status != "present":
-            reason = f"база не содержит редакцию проекта: {state.describe()}"
-            code = "revision-missing"
-            note = "рабочая база не содержит редакцию проекта: пробы исполнения не выполнялись"
-        elif changed is True:
-            reason = ("основная конфигурация рабочей базы не применена к БД (КонфигурацияИзменена): "
-                      "пробы исполнили бы прежний код — обновите конфигурацию базы данных")
-            code = None
-            note = "конфигурация БД рабочей базы не обновлена: пробы исполнения не выполнялись"
-        else:
-            reason = ("применение конфигурации к БД не проверить (COM): пробы исполнили бы "
-                      "неизвестный код — проверьте обновление базы или задайте loadProject = true")
-            code = None
-            note = ("применение конфигурации рабочей базы к БД не проверено (COM): "
-                    "пробы исполнения не выполнялись")
-        for name in RUNTIME:
-            ctx.gate.block(name, reason, code)
-        return note
-    if changed is False:
+        rc, sec, out = platform.update_db()
+        if rc:
+            raise InfraError(f"обновление конфигурации БД: rc={rc} {out[-500:]}", code="platform-failed")
+        ctx.timings["update"] = sec
+        why = "основная конфигурация не была применена к БД" if changed else "проверить применение не удалось (COM)"
+        return f"конфигурация БД копии обновлена ({round(sec, 1)} c): {why}"
+    # --vendor: head — выгрузка самой ИБ (статусы A/D — отличие от поставщика, не от базы): только КонфигурацияИзменена
+    state = None if ctx.plan.get("vendor") else revision.revision_state(
+        platform, ctx.config_root, ctx.plan, ctx.repo, ctx.run_dir)
+    # проверка «применено к БД» — после выгрузки (остаточная гонка: сторонний Конфигуратор/EDT может менять базу)
+    changed = db_config_changed(platform, progid)
+    if changed is False and (state is None or state.status == "present"):
         return None
-    rc, sec, out = platform.update_db()
-    if rc:
-        raise InfraError(f"обновление конфигурации БД: rc={rc} {out[-500:]}", code="platform-failed")
-    ctx.timings["update"] = sec
-    why = "основная конфигурация не была применена к БД" if changed else "проверить применение не удалось (COM)"
-    return f"конфигурация БД копии обновлена ({round(sec, 1)} c): {why}"
+    if state is not None and state.status != "present":
+        if state.status == "mismatch":
+            reason = ("база не содержит редакцию проекта (сравнены только изменённые файлы плана): "
+                      f"{state.describe()}")
+            note = "изменённые файлы проекта не совпали с рабочей базой: пробы исполнения не выполнялись"
+        else:
+            reason = ("редакция проекта не подтверждена (сравниваются только изменённые файлы плана): "
+                      f"{state.describe()}")
+            note = "изменённый набор проекта в рабочей базе не подтверждён: пробы исполнения не выполнялись"
+        code = "revision-missing"
+    elif changed is True:
+        reason = ("основная конфигурация рабочей базы не применена к БД (КонфигурацияИзменена): "
+                  "пробы исполнили бы прежний код — обновите конфигурацию базы данных")
+        code = "base-not-applied"
+        note = "конфигурация БД рабочей базы не обновлена: пробы исполнения не выполнялись"
+    else:
+        reason = ("применение конфигурации к БД не проверить (COM): пробы исполнили бы "
+                  "неизвестный код — проверьте обновление базы или задайте loadProject = true")
+        code = "base-check-failed"
+        note = ("применение конфигурации рабочей базы к БД не проверено (COM): "
+                "пробы исполнения не выполнялись")
+    for name in RUNTIME:
+        ctx.gate.block(name, reason, code)
+    return note
 
 
 def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None):

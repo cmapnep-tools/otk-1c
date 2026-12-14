@@ -35,6 +35,12 @@ from ..sources import bsl, contexts, gitdiff, layout
 from . import query_cases, reasons, verification
 
 PROBE_FAIL = model.FAIL
+# вердикт кода 2, когда рабочая база заблокировала пробы исполнения (коды причин — reasons.BLOCKING_CODES)
+BLOCKING_VERDICTS = {
+    "revision-missing": "пробы исполнения не выполнялись: редакция проекта в базе не подтверждена",
+    "base-not-applied": "пробы исполнения не выполнялись: конфигурация базы не обновлена (КонфигурацияИзменена)",
+    "base-check-failed": "пробы исполнения не выполнялись: применение конфигурации к базе не проверить (COM)",
+}
 _POS = re.compile(r"\((\d+),(\d+)\)")
 # префикс ошибки компиляции пробы: «[<расширение> ]<модуль>(строка,колонка): »
 _COMPILE_PREFIX = re.compile(r"^(?:\S+ )?\S+?\(\d+,\d+\):\s*")
@@ -415,11 +421,14 @@ def checked_count(static, run, designer=None):
     return probes + len(st.get("checked", [])) + analyzer_checks + ext_checks + int(bool((designer or {}).get("ran")))
 
 
-def verdict(plan, findings, static, run, infra_errors, designer=None, missing=()):
+def verdict(plan, findings, static, run, infra_errors, designer=None, missing=(), blocked=()):
     has_input = any(plan.get(key) for key in ("modules", "queries", "scenarios", "smoke",
                                              "removedModules", "metadata"))
     if infra_errors:
         return 2, "сбой инфраструктуры"
+    if blocked:
+        code = blocked[0].get("reasonCode")
+        return 2, BLOCKING_VERDICTS.get(code, "пробы исполнения не выполнялись: база не готова")
     if any(f["severity"] == "error" for f in findings):
         return 1, "есть ошибки — не отправлять"
     if has_input and checked_count(static, run, designer) == 0:
@@ -540,7 +549,8 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
     not_checked_.extend(verification.bsla_gaps(plan, static_))
     uncovered_ = uncovered(plan, run)
     missing = [] if bad else missing_required(plan, closes, uncovered_, not_checked_, run_)
-    code, text = verdict(plan, findings, static, run, infra, designer, missing)
+    blocked = [i for i in not_checked_ if i.get("reasonCode") in reasons.BLOCKING_CODES]
+    code, text = verdict(plan, findings, static, run, infra, designer, missing, blocked)
     an_info = static_.get("analyzerInfo") or {}
     bslls_error = an_info.get("error")
     an_name = "BSL LS" if an_info.get("analyzer", "bslls") == "bslls" else \
