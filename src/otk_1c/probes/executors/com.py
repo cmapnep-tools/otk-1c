@@ -146,7 +146,9 @@ class Com:
             note = "внешнее соединение исключено настройкой (environment.contexts)"
         elif ctx.env.get("executors", {}).get("server", "auto") != "yaxunit" and (
                 (server and gate.enabled("probes-server")) or (queries and gate.enabled("queries"))):
-            ok, note = available(progid)
+            if ctx.com_probe is None:
+                ctx.com_probe = available(progid)
+            ok, note = ctx.com_probe
         ctx.have["com"] = ok
         if ec_off and not ctx.have["yaxunit"]:
             # COM исключён настройкой, а не отсутствует — в причине «не проверено» совета про COM нет

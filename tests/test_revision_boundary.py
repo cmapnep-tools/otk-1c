@@ -8,9 +8,21 @@ from unittest import mock
 from otk_1c import checks, config
 from otk_1c.gate import pipeline, runner
 from otk_1c.probes.executors import com
-from test_collect import BASE_MODULE
+from test_collect import BASE_MODULE, write
 from test_contracts import fill
 from test_runner_db_config import MODULE, Platform
+
+FORM_OLD = "&НаКлиенте\nПроцедура К()\n\tА = 1;\nКонецПроцедуры\n"
+FORM_NEW = "&НаКлиенте\nПроцедура К()\n\tА = 2;\nКонецПроцедуры\n"
+FORM_XML = ("<MetaDataObject><CommonForm><Properties><FormType>Managed</FormType></Properties>"
+            "</CommonForm></MetaDataObject>")
+FORM_DESC = "<Form/>"
+PARENT_CONFIG = ('<MetaDataObject><Configuration><Properties><ScriptVariant>Russian</ScriptVariant></Properties>'
+                 '<ChildObjects><Catalog>НетТакогоСправочника</Catalog></ChildObjects></Configuration></MetaDataObject>')
+PARENT_CATALOG = ('<MetaDataObject><Catalog><Properties><Name>НетТакогоСправочника</Name></Properties></Catalog>'
+                  '</MetaDataObject>')
+PARENT_NEWER_CONFIG = ('<MetaDataObject version="2.23"><Configuration><Properties>'
+                       '<ScriptVariant>Russian</ScriptVariant></Properties></Configuration></MetaDataObject>')
 
 
 def module(path, kind, strategy, contexts, **extra):
@@ -23,7 +35,8 @@ def module(path, kind, strategy, contexts, **extra):
 
 class RevisionBoundaryTest(unittest.TestCase):
     def gate_run(self, *, parent=False, name="probes-server", mode="auto", rc=0, broken=False,
-                 db_matches_source=False):
+                 db_matches_source=False, form=False, query=False, contexts=None, yaxunit=None,
+                 parent_config=None, parent_files=None):
         tmp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(tmp_dir.cleanup)
         tmp = Path(tmp_dir.name).resolve()
@@ -34,7 +47,14 @@ class RevisionBoundaryTest(unittest.TestCase):
         text = BASE_MODULE.replace("А = 1;", "А = 2;")
         if broken:
             text = BASE_MODULE.replace("А = 1;", "А = Справочники.НетТакогоСправочника.ПустаяСсылка();")
+        elif query:
+            text = BASE_MODULE.replace("А = 1;", 'Т = "ВЫБРАТЬ 1 КАК П";')
         fill(new, text)
+        if form:
+            for d, code in ((old, FORM_OLD), (new, FORM_NEW)):
+                write(d, "CommonForms/Ф.xml", FORM_XML)
+                write(d, "CommonForms/Ф/Ext/Form.xml", FORM_DESC)
+                write(d, "CommonForms/Ф/Ext/Form/Module.bsl", code)
         cfg = config._merge(
             config.DEFAULTS,
             {
@@ -44,7 +64,21 @@ class RevisionBoundaryTest(unittest.TestCase):
         )
         cfg["checks"].update({"metadata": "auto", name: mode})
         cfg["checks"]["extcheck"] = "auto" if rc else "off"
-        if parent:
+        if contexts is not None:
+            cfg["environment"]["contexts"] = contexts
+        if yaxunit is not None:
+            cfg["environment"]["yaxunit"] = yaxunit
+        if parent_config is not None:
+            parent_root = tmp / "parent"
+            write(parent_root, "Configuration.xml", parent_config)
+            for rel, body in (parent_files or {}).items():
+                write(parent_root, rel, body)
+            cfg["project"]["parent"] = str(parent_root)
+        elif parent == "newer":
+            parent_root = tmp / "parent"
+            write(parent_root, "Configuration.xml", PARENT_NEWER_CONFIG)
+            cfg["project"]["parent"] = str(parent_root)
+        elif parent:
             cfg["project"]["parent"] = str(old)
         dump = new if db_matches_source else old
         platform = Platform(rc=rc, files={MODULE: (dump / MODULE).read_bytes()})
@@ -132,6 +166,102 @@ class RevisionBoundaryTest(unittest.TestCase):
         self.assertEqual([i["reasonCode"] for i in res["infra"]], ["platform-failed"])
         self.assertTrue(any(f.get("severity") == "error" for f in res["findings"]))
 
+    def test_no_dependencies_no_revision_check(self):
+        """Цели есть, но проверить их нечем (нет YAxUnit) — сверка не запускается, остаётся штатное no-yaxunit."""
+        cases = (
+            ("form-smoke", {"form": True, "name": "smoke"}),
+            ("query-without-ec", {"query": True, "name": "queries", "contexts": ["Server", "ThinClient"]}),
+        )
+        for case, opts in cases:
+            for mode in ("auto", "on"):
+                with self.subTest(case=case, mode=mode):
+                    res, called, calls, changed = self.gate_run(mode=mode, **opts)
+                    self.assertFalse(called)
+                    self.assertNotIn("/DumpConfigToFiles", calls)
+                    self.assertEqual(changed, [])
+                    reasons = [i.get("reasonCode") for i in res["notChecked"] + res["infra"]]
+                    self.assertNotIn("revision-missing", reasons)
+                    self.assertNotIn("base-not-applied", reasons)
+                    self.assertNotIn("base-check-failed", reasons)
+                    if mode == "auto":
+                        self.assertEqual(res["code"], 0, res)
+                        self.assertIn("no-yaxunit", [i.get("reasonCode") for i in res["notChecked"]])
+                        self.assertEqual(res["infra"], [])
+                    else:
+                        self.assertEqual((res["code"], res["verdict"]), (2, "сбой инфраструктуры"))
+                        self.assertIn("no-yaxunit", [i.get("reasonCode") for i in res["infra"]])
+                        self.assertEqual(res["notChecked"], [])
+
+    def test_vendor_without_dependencies_skips_db_check(self):
+        """--vendor в рабочей базе: без зависимостей у целей сверка и КонфигурацияИзменена() не вызываются."""
+        for name, plan_extra in (
+            ("queries", {"queries": [{"id": "q1", "module": MODULE, "line": 1, "text": "ВЫБРАТЬ 1 КАК П",
+                                      "complete": True}],
+                         "contextsAvailable": ["Server", "ThinClient"]}),
+            ("smoke", {"smoke": [{"path": "Форма/Form.xml", "form": "Форма"}]}),
+        ):
+            for mode in ("auto", "on"):
+                with self.subTest(name=name, mode=mode):
+                    tmp_dir = tempfile.TemporaryDirectory()
+                    self.addCleanup(tmp_dir.cleanup)
+                    tmp = Path(tmp_dir.name).resolve()
+                    platform = Platform()
+                    plan = {
+                        "source": ".", "sourceFormat": "designer-xml", "base": "a", "head": "b",
+                        "headDir": str(tmp), "baseSha": None, "headSha": None,
+                        "modules": [], "queries": [], "scenarios": [], "smoke": [], "forms": [],
+                        "removedModules": [], "metadata": [], "requiredContexts": [],
+                        "contextsAvailable": ["Server", "ThinClient", "ExternalConnection"],
+                        "vendor": {"changed": 1}, **plan_extra,
+                    }
+                    cfg = {"environment": {"connection": "/Fбаза", "comConnector": "V85.COMConnector"},
+                           "project": {}, "checks": {n: "off" for n in checks.BY_NAME}}
+                    cfg["checks"][name] = mode
+                    gate = checks.Gate(cfg)
+                    changed_calls = []
+
+                    class Session:
+                        pass
+                    session = Session()
+                    session.platform = platform
+
+                    def fake_changed(*args, _calls=changed_calls):
+                        _calls.append(args)
+                        return None
+
+                    with (
+                        mock.patch.object(runner, "db_config_changed", fake_changed),
+                        mock.patch.object(com, "available",
+                                          side_effect=AssertionError("COM не должен проверяться")),
+                        mock.patch.object(com.Com, "run", side_effect=AssertionError("пробы не должны идти")),
+                    ):
+                        runner._run(tmp, plan, cfg, tmp / "run", tmp, log=lambda *a: None,
+                                    session=session, gate=gate)
+                    self.assertEqual(changed_calls, [])
+                    self.assertEqual(platform.calls, ["unlock"])
+                    if mode == "auto":
+                        self.assertIn("no-yaxunit", [i.get("reasonCode") for i in gate.not_checked])
+                        self.assertEqual(gate.infra, [])
+                    else:
+                        self.assertIn("no-yaxunit", [i.get("reasonCode") for i in gate.infra])
+                        self.assertEqual(gate.not_checked, [])
+
+    def test_main_config_parent_format_ignored(self):
+        """Основная конфигурация: формат проверяется по source_root, а не по parent."""
+        res, called, _, _ = self.gate_run(parent="newer", db_matches_source=True)
+        self.assertEqual(res["infra"], [])
+        self.assertEqual(res["code"], 0)
+        self.assertTrue(called)
+
+    def test_main_config_parent_not_part_of_static(self):
+        """Основная конфигурация: объект только из parent не скрывает ошибку metadata-ref."""
+        res, _, _, _ = self.gate_run(
+            broken=True, db_matches_source=True, parent_config=PARENT_CONFIG,
+            parent_files={"Catalogs/НетТакогоСправочника.xml": PARENT_CATALOG})
+        self.assertTrue(any(f.get("rule") == "metadata-ref" and f.get("severity") == "error"
+                            for f in res["findings"]), res["findings"])
+        self.assertEqual(res["code"], 1)
+
 
 class RuntimeTargetsTest(unittest.TestCase):
     def targets(self, plan, checks_cfg=None):
@@ -169,6 +299,32 @@ class RuntimeTargetsTest(unittest.TestCase):
         plan = self.base_plan(modules=[module("М", "CommonModule", "missing-method", ["ExternalConnection"])],
                               contextsAvailable=["Server"])
         self.assertEqual(self.targets(plan), [])
+
+    def test_dependencies(self):
+        """Цель учитывается только если зависимости доступны; COM проверяется по условиям Com.select."""
+        gate = checks.Gate({"checks": {}})
+        probe = self.base_plan(modules=[module("М", "CommonModule", "missing-method", ["Server"])])
+        self.assertEqual(runner.runtime_targets(probe, gate, env={}, have={"ib": True, "yaxunit": False},
+                                                com_check=lambda: True), ["probes-server"])
+        self.assertEqual(runner.runtime_targets(probe, gate, env={}, have={"ib": True, "yaxunit": False},
+                                                com_check=lambda: False), [])
+        calls = []
+        self.assertEqual(runner.runtime_targets(
+            probe, gate, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": False},
+            com_check=lambda: calls.append(1) or True), [])
+        self.assertEqual(calls, [])
+        self.assertEqual(runner.runtime_targets(probe, gate, env={}, have={"ib": True, "yaxunit": True},
+                                                com_check=lambda: calls.append(1) or False), ["probes-server"])
+        self.assertEqual(calls, [])
+        client = self.base_plan(modules=[module("М", "CommonModule", "missing-method", ["ThinClient"])])
+        self.assertEqual(runner.runtime_targets(client, gate, env={}, have={"ib": True, "yaxunit": False}), [])
+        query = self.base_plan(queries=[{"id": "q1", "module": "М/Module.bsl", "line": 1, "text": "ВЫБРАТЬ 1",
+                                         "complete": True}], contextsAvailable=["Server"])
+        self.assertEqual(runner.runtime_targets(query, gate, env={}, have={"ib": True, "yaxunit": False},
+                                                com_check=lambda: calls.append(1) or True), [])
+        self.assertEqual(calls, [])
+        smoke = self.base_plan(smoke=[{"path": "Форма/Form.xml", "form": "Форма"}])
+        self.assertEqual(runner.runtime_targets(smoke, gate, env={}, have={"ib": True, "yaxunit": False}), [])
 
 
 if __name__ == "__main__":

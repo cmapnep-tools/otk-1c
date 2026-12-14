@@ -149,9 +149,11 @@ def _build(repo, plan, cfg, run_dir, tree_root, platform, session):
 RUNTIME = ("probes-server", "probes-client", "queries", "scenarios", "smoke")   # исполняют конфигурацию БД
 
 
-def runtime_targets(plan, gate):
-    """Проверки RUNTIME, у которых есть фактические цели в плане и которые включены: они будут исполнять код
-    базы. Без запуска исполнителей и установки расширений — те же условия, что у select исполнителей."""
+def runtime_targets(plan, gate, env=None, platform=None, have=None, com_check=None):
+    """Проверки RUNTIME, у которых есть фактические цели в плане, которые включены и чьи зависимости доступны:
+    они реально исполнят код базы. Без запуска исполнителей и установки расширений — те же условия, что у
+    select исполнителей (Com.select/Probes.select/Smoke.select/Scenarios.select и Gate.ready). have — какие
+    зависимости есть ({"ib", "yaxunit", "com"}), com_check() — проверить COM-соединение (результат кешируется)."""
     available = list(plan.get("contextsAvailable") or ())
     modules = list(plan.get("modules") or ())
     ec_off = "ExternalConnection" not in available
@@ -170,7 +172,38 @@ def runtime_targets(plan, gate):
         "scenarios": bool(plan.get("scenarios")),
         "smoke": bool(plan.get("smoke")) and "ThinClient" in available,
     }
-    return [name for name in RUNTIME if present[name] and gate.mode[name] != "off"]
+    env = env or {}
+    if have is None:
+        if env:
+            cfe = env.get("yaxunit")
+            have = {"ib": True, "yaxunit": bool(cfe and Path(cfe).exists())}
+        else:
+            have = {"ib": True, "yaxunit": True}
+    ib_ok = bool(have.get("ib", True))
+    yaxunit_ok = bool(have.get("yaxunit"))
+    enabled = {name: present[name] and gate.mode[name] != "off" for name in RUNTIME}
+    # COM — по тем же условиям, что Com.select: внешнее соединение доступно, сервер не на YAxUnit и есть
+    # включённая цель probes-server/queries; проверяется, только когда от него зависит выполнение (YAxUnit нет)
+    server_auto = env.get("executors", {}).get("server", "auto") != "yaxunit"
+    com_ok = bool(have.get("com"))
+    need_com = not ec_off and server_auto and (enabled["probes-server"] or enabled["queries"])
+    if need_com and not yaxunit_ok and not com_ok:
+        if com_check is not None:
+            com_ok = bool(com_check())
+        elif platform is not None and env:
+            progid = env.get("comConnector") or com_progid(platform.bin)
+            com_ok = bool(com.available(progid)[0])
+    com_exec = server_auto and not ec_off and com_ok
+    server_ok = ib_ok and (yaxunit_ok or com_exec)
+    yax_ok = ib_ok and yaxunit_ok
+    possible = {
+        "probes-server": enabled["probes-server"] and server_ok,
+        "probes-client": enabled["probes-client"] and yax_ok,
+        "queries": enabled["queries"] and server_ok,
+        "scenarios": enabled["scenarios"] and yax_ok,
+        "smoke": enabled["smoke"] and yax_ok,
+    }
+    return [name for name in RUNTIME if possible[name]]
 
 
 def db_config_changed(platform, progid):
@@ -251,9 +284,11 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
     run_dir = Path(run_dir)
     platform = session.platform if session else Platform(env, run_dir)
     parent = cfg["project"].get("parent")
+    extension = cfg["project"].get("extension")
     source_root = Path(tree_root) / plan["source"]
     parent_root = (Path(repo) / parent).resolve() if parent else None
-    config_root = parent_root or source_root
+    # parent (основная конфигурация) нужен только расширению; у основной конфигурации проверяется source_root
+    config_root = (parent_root if extension else None) or source_root
     # выгрузка новее платформы не загрузится («Неизвестная версия формата»): сказать это до сборки копии ИБ
     ib_tools.require_format(config_root, getattr(platform, "bin", None))
 
@@ -284,15 +319,22 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
             ctx.notes.append(b[key])
             log(f"сборка: {b[key]}")
     log(f"сборка: {b['action']} ({ctx.timings['build']} c" + edt_note)
-    if plan.get("vendor") or (session and not cfg["project"].get("extension") and not env.get("loadProject")):
-        targets = runtime_targets(plan, ctx.gate) if session else list(RUNTIME)
+    cfe = env.get("yaxunit")
+    ctx.have.update({"ib": True, "yaxunit": bool(cfe and Path(cfe).exists())})
+    if plan.get("vendor") or (session and not extension and not env.get("loadProject")):
+        def probe_com():
+            if ctx.com_probe is None:
+                progid = env.get("comConnector") or com_progid(platform.bin)
+                ctx.com_probe = com.available(progid)
+            return ctx.com_probe[0]
+
+        targets = (runtime_targets(plan, ctx.gate, env, platform, ctx.have, probe_com) if session
+                   else list(RUNTIME))
         if not session or targets:           # без намеченных проверок исполнения сверка не нужна (и копия не меняется)
             note = _apply_db_config(ctx, session, targets)
             if note:
                 ctx.notes.append(note)
                 log(f"сборка: {note}")
-    cfe = env.get("yaxunit")
-    ctx.have.update({"ib": True, "yaxunit": bool(cfe and Path(cfe).exists())})
 
     chosen = [(ex, ex.select(ctx)) for ex in executors.EXECUTORS]
     evidence = ext_evidence.active.get()
