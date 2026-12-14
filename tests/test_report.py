@@ -135,12 +135,62 @@ class TestReport(unittest.TestCase):
         self.assertNotIn("private", json.dumps(saved, ensure_ascii=False))
         self.assertEqual(schema_check.errors(saved, schema_check.load("summary")), [])
         self.assertEqual(schema_check.errors(result, schema_check.load("report-result")), [])
-        filtered = public.public_summary({"dbAdmission": {
-            "provider": "other", "revision": "present", "application": "applied", "compared": True,
-            "mismatched": 0, "unchecked": -1, "reasonCode": None}})
-        self.assertEqual(filtered["dbAdmission"], {"revision": "present", "application": "applied",
-                                                   "mismatched": 0, "reasonCode": None})
-        self.assertNotIn("dbAdmission", public.public_summary({"dbAdmission": "строка"}))
+        for bad in (
+            {"provider": "other", "revision": "present", "application": "applied", "compared": True,
+             "mismatched": 0, "unchecked": -1, "reasonCode": None},
+            {"revision": "present", "application": "applied", "compared": 1, "mismatched": 0, "unchecked": 0},
+            {"provider": "com", "revision": "present", "application": "applied", "compared": True,
+             "mismatched": 0, "unchecked": 0, "reasonCode": None},
+            {"provider": "com", "revision": "present", "application": "applied", "compared": 1,
+             "mismatched": 0, "unchecked": -1, "reasonCode": None},
+            {"provider": "com", "revision": "present", "application": "applied", "compared": 1,
+             "mismatched": 0, "unchecked": 0, "reasonCode": "other"},
+            "строка", [], 5, None,
+        ):
+            with self.subTest(bad=bad):
+                self.assertNotIn("dbAdmission", public.public_summary({"dbAdmission": bad}))
+
+    def test_report_omits_broken_db_admission_and_keeps_explicit_block(self):
+        """Битый/неполный dbAdmission в run.json не ломает report --json и не публикуется:
+        summary.json и report --json валидны по схемам, явный блок из notChecked и код 2 сохраняются."""
+        import contextlib
+        import io
+
+        import otk_1c
+        import schema_check
+        from otk_1c import cli
+
+        plan = {**PLAN, "schema": "otk.plan.v1", "version": otk_1c.__version__,
+                "modules": [{**PLAN["modules"][0], "owner": "ОбщийМодуль.М", "contexts": ["Server"]}],
+                "requiredContexts": [], "contextsAvailable": ["Server"]}
+        tmp = Path(tempfile.mkdtemp(prefix="otk-test-"))
+        self.addCleanup(rmtree_force, tmp)
+        run_dir = tmp / "r"
+        run_dir.mkdir()
+        (run_dir / "otk.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        block = {"check": "probes-server", "what": "проверка «компиляция на сервере»",
+                 "reason": "основная конфигурация не применена к БД", "reasonCode": "base-not-applied"}
+        for bad in ("строка", {"revision": "present", "application": "applied"}, 42):
+            with self.subTest(bad=bad):
+                (run_dir / "summary.json").unlink(missing_ok=True)
+                run = {"schema": "otk.run.v1", "version": otk_1c.__version__, "plan": model.plan_id(plan),
+                       "timings": {}, "notes": [], "results": [], "notChecked": [block], "infra": [],
+                       "dbAdmission": bad}
+                (run_dir / "run.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli.main(["report", "--repo", str(tmp), "--run-dir", str(run_dir), "--json"])
+                result = json.loads(out.getvalue())
+                self.assertEqual(code, 2)
+                self.assertEqual(result["code"], 2)
+                self.assertIsNone(result["error"], err.getvalue())
+                self.assertNotIn("dbAdmission", result["summary"])
+                self.assertIn("base-not-applied", [i.get("reasonCode") for i in result["summary"]["notChecked"]])
+                saved = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+                self.assertNotIn("dbAdmission", saved)
+                self.assertIn("base-not-applied", [i.get("reasonCode") for i in saved["notChecked"]])
+                self.assertEqual(schema_check.errors(saved, schema_check.load("summary")), [])
+                self.assertEqual(schema_check.errors(result, schema_check.load("report-result")), [])
 
     def test_public_text_keeps_paths_and_identifiers(self):
         """Маскирование не съедает пути Linux и хвосты идентификаторов: секрет — только отдельный ключ."""

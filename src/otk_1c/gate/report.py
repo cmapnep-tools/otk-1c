@@ -30,7 +30,7 @@ from xml.sax.saxutils import escape
 from .. import __version__, critical, lang, model
 from ..errors import InfraError
 from ..probes.platform import CHECK_MODES
-from ..public import public_summary as public_summary
+from ..public import db_admission, public_summary as public_summary
 from ..sources import bsl, contexts, gitdiff, layout
 from . import decision, query_cases, reasons, verification
 from .decision import checked_count as checked_count, verdict as verdict
@@ -558,13 +558,15 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
         for name, step in (("static", static), ("run", run)):
             if step is None:
                 summary["notChecked"].append({"what": name, "reason": "нет результата шага для этого плана"})
-    if admission := run_.get("dbAdmission"):
+    raw_admission = run_.get("dbAdmission")
+    admission = db_admission(raw_admission)
+    if admission is not None:
         summary["dbAdmission"] = admission
-    # Для прежних run.v1 без dbAdmission сохраняем явные коды пропусков.
+    # Для прежних run.v1 без dbAdmission сохраняем явные коды пропусков; битое поле не роняет сводку.
     blocked = {i["reasonCode"] for i in run_.get("notChecked", [])
                if i.get("reasonCode") in decision.BLOCKING_VERDICTS}
-    if admission and admission.get("reasonCode"):
-        blocked.add(admission["reasonCode"])
+    if isinstance(raw_admission, dict) and raw_admission.get("reasonCode") in decision.BLOCKING_VERDICTS:
+        blocked.add(raw_admission["reasonCode"])
     summary["code"], summary["verdict"] = verdict(
         plan, findings, static, run, infra, designer, missing, blocked,
         bslls_gap=bool(plan.get("requireBslls") and bslls_gaps),

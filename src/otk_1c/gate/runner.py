@@ -128,10 +128,15 @@ def restore(session, log, error=None):
 
 def base_notes(plan, env=None):
     """Примечание шага run без git с «было» (контракт загрузки — build.build_dirs). В рабочей базе
-    (environment.connection), в том числе с loadProject = true, копия не считается загруженной «было»."""
+    (environment.connection) без loadProject проект не загружается; с loadProject = true частичная загрузка
+    тоже считает базу содержащей «было»."""
     env = env or {}
-    if plan.get("baseDir") and not plan.get("vendor") and not env.get("connection"):
+    if not plan.get("baseDir") or plan.get("vendor"):
+        return []
+    if not env.get("connection"):
         return ["копия ИБ считается загруженной выгрузкой «было» (--base-dir): загружены только отличия"]
+    if env.get("loadProject"):
+        return ["рабочая база считается содержащей выгрузку «было» (--base-dir): загружены только отличия"]
     return []
 
 

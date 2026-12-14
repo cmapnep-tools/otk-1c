@@ -24,7 +24,10 @@ Each check is enabled in `[checks]`: `on`, `auto` (the default) or `off`. If a d
 | `smoke` | opening of the changed forms | infobase copy, YAxUnit |
 
 `otk doctor` shows what has been found on the machine, which checks are available and what is lost without the rest.
-If a check in the `on` mode is unavailable, `doctor` ends with code 2.
+If a check in the `on` mode is unavailable, `doctor` ends with code 2. In a production infobase without
+`loadProject` with `executors.server = "yaxunit"`, unavailable YAxUnit admission (no `preinstalledTools = true` and
+no `ibcmd` for a file infobase) makes YAxUnit-dependent checks unavailable with `reasonCode` `base-check-failed` —
+the same as in `gate`.
 
 For `platform-api`, OTK indexes the syntax assistant help by itself from the installed platforms (a few seconds on the
 first access; if the `.hbk` files have changed, the index is rebuilt). If there is no version of its own, the index

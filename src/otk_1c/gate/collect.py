@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .. import lang, local_cache, model
 from ..errors import InfraError
-from ..sources import bsl, dirdiff, gitdiff, layout, module_kinds, queries, query_batches
+from ..sources import bsl, changes as changes_mod, dirdiff, gitdiff, layout, module_kinds, queries, query_batches
 
 
 def _method_dict(m):
@@ -141,6 +141,8 @@ def collect(repo, base, head, source_dir, contexts_available, ordinary_applicati
     ref = head_sha or head
     with gitdiff.Blobs(repo) as blobs:
         changes = sorted(gitdiff.changes(repo, base_sha, ref, prefix), key=lambda c: c.path)
+        digest = (changes_mod.worktree_digest(repo, base_sha, prefix, changes)
+                  if head is gitdiff.WORKTREE else None)
         everything = gitdiff.is_empty_tree(repo, base_sha)     # gate --all: diff не нужен, все строки новые
         if not everything:
             modules = [c for c in changes if c.status != "D" and module_kinds.is_module(c.path[len(prefix):])]
@@ -150,7 +152,8 @@ def collect(repo, base, head, source_dir, contexts_available, ordinary_applicati
             ch.path = ch.path[len(prefix):]
             ch.old_path = ch.old_path[len(prefix):] if ch.old_path else None
         header = {"base": base, "baseSha": base_sha,
-                  "head": head if head is not gitdiff.WORKTREE else "WORKTREE", "headSha": head_sha}
+                  "head": head if head is not gitdiff.WORKTREE else "WORKTREE", "headSha": head_sha,
+                  **({"inputDigest": digest} if digest else {})}
         def compute():
             return _collect(header, source_dir, changes, everything, lambda rel: blobs.show(base_sha, prefix + rel),
                             lambda rel: blobs.show(ref, prefix + rel), contexts_available, ordinary_application, parent,
@@ -173,7 +176,8 @@ def collect_dirs(base_dir, head_dir, contexts_available, ordinary_application=Fa
     changes = dirdiff.changes(base_dir, head_dir, module_kinds.is_module)
     base_str = str(base_dir) if base_dir else None
     header = {"base": base_str, "baseSha": None, "baseDir": base_str,
-              "head": str(head_dir), "headSha": None, "headDir": str(head_dir)}
+              "head": str(head_dir), "headSha": None, "headDir": str(head_dir),
+              "inputDigest": changes_mod.dirs_digest(base_str, str(head_dir), changes)}
     return _collect(header, ".", changes, base_dir is None,
                     (lambda rel: dirdiff.read(base_dir, rel)) if base_dir else (lambda rel: None),
                     lambda rel: dirdiff.read(head_dir, rel), contexts_available, ordinary_application, parent,

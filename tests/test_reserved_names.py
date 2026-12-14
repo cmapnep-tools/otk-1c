@@ -1,4 +1,5 @@
 """Зарезервированные имена расширений ОТК отклоняются до любой загрузки и до открытия рабочей базы."""
+import contextlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -137,6 +138,18 @@ class ReservedNamesTest(unittest.TestCase):
                              self.tmp / "run", extension="OTK_AVAIL")
         self.assertEqual(error.exception.code, "config-invalid")
         self.assertEqual(platform.calls, [])
+
+    def test_vendor_rejects_reserved_extension_before_vendor_prepare(self):
+        cfg = config._merge(config.DEFAULTS, {"project": {"extension": "otk"},
+                                              "environment": {"ib": str(self.tmp / "ib")},
+                                              "checks": {n: "off" for n in checks.BY_NAME}})
+        with mock.patch.object(pipeline.vendor_mod, "prepare",
+                               side_effect=AssertionError("vendor.prepare не должен вызываться")):
+            with self.assertRaises(InfraError) as error:
+                pipeline._gate_run(self.tmp, cfg, self.tmp / "run", pipeline.GateOptions(vendor=True),
+                                   lambda *_a: None, contextlib.ExitStack(), None)
+        self.assertEqual(error.exception.code, "config-invalid")
+        self.assertIn("служебным расширением", str(error.exception))
 
     def test_normal_extension_name_passes(self):
         ib_tools.check_name("Расш", what="расширение проекта")

@@ -38,6 +38,7 @@ BY_NAME = {c.name: c for c in CHECKS}
 DEPS = {
     "ib": "копия ИБ (--ib или --connection; environment.ib или connection)",
     "yaxunit": "YAxUnit (--yaxunit; environment.yaxunit)",
+    "yaxunit-admission": "допуск YAxUnit к рабочей базе (preinstalledTools = true или ibcmd для файловой ИБ)",
     "com": "COM-соединение (Windows, pywin32)",
     "analyzer": "анализатор BSL по environment.analyzer: BSL LS (--bslls, environment.bslls, OTK_BSLLS, PATH "
                 "или расширение VS Code «Language 1C (BSL)») "
@@ -47,7 +48,8 @@ DEPS = {
 }
 # зависимость doctor и DEPS -> код причины (gate/reasons.CODES), когда её нет
 DEP_CODES = {"python": "no-python", "git": "no-git", "platform": "no-platform", "ibcmd": "no-ibcmd", "ib": "no-ib",
-             "yaxunit": "no-yaxunit", "display": "no-display", "com": "no-com", "bslls": "no-analyzer",
+             "yaxunit": "no-yaxunit", "yaxunit-admission": "base-check-failed", "display": "no-display",
+             "com": "no-com", "bslls": "no-analyzer",
              "bsl-analyzer": "no-analyzer", "analyzer": "no-analyzer", "edtcli": "no-edtcli", "help": "no-help",
              "availability": "no-availability"}
 

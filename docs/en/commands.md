@@ -42,10 +42,13 @@ updates; for `scaffold` the external draft command is not run.
 `gate` and `report` print a brief summary (see [“Brief summary in the console”](../report.md#краткая-сводка-в-консоли)
 (in Russian)); `--full` — the whole one.
 
-The plan of `collect --worktree` and `collect --dir --base-dir` is bound to the diff of its inputs: if the working
-tree or the “before”/“after” directories changed after `collect`, `run` with such a plan rejects the probes before
-loading the infobase (`input-changed`) and asks to recompute the plan (`otk collect`). `gate --worktree` snapshots the
-working tree into a commit and does not depend on later edits.
+The plan of `collect --worktree` and `collect --dir --base-dir` is bound to the diff and content of its inputs
+(`inputDigest` fingerprint): if the working tree or the “before”/“after” directories changed after `collect` —
+another file list (deletion, addition, rename), the content of an already changed file (including in “before”), a
+directory is unavailable or gone even with an empty diff — `run` with such a plan rejects the probes before loading
+the infobase (`input-changed`) and asks to recompute the plan (`otk collect`). A plan without an input fingerprint
+(older version) is not silently accepted: run `collect` again. `gate --worktree` snapshots the working tree into a
+commit and does not depend on later edits.
 
 ## Command line only
 
@@ -111,7 +114,8 @@ the end of the output): the summary, the plan and the step files contain fragmen
 loads into it only the differences of `--dir`. This is not verified: if the copy contains something else, the probes
 will check the wrong code. If you are not sure, run without `--base-dir` (full load) or with `--static-only`. A chain
 of checks keeps the contract by itself: after `gate --base-dir A --dir B` the copy contains B, and the next check is
-`--base-dir B --dir C`.
+`--base-dir B --dir C`. In a production infobase with `loadProject = true` and `--base-dir`, only the differences
+from “before” are loaded — the infobase is assumed to contain “before”, and the summary note says so.
 
 **Which mode to choose without git.** During development (a hook, an answer in seconds) — `--dir` + `--base-dir`: put
 the “before” dump aside before starting the task, and the differences from it are checked. A one-off check — the same
