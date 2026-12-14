@@ -109,6 +109,7 @@ def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None):
     except BaseException as e:
         restore(session, log, e)
         raise
+    out["notes"] = base_notes(plan, env) + out["notes"]
     restored = restore(session, log)
     out["notes"].append(restored)
     if session.unrestored:                # проверка прошла, а база не возвращена — не зелёный прогон

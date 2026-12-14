@@ -27,7 +27,8 @@ Each check is enabled in `[checks]`: `on`, `auto` (the default) or `off`. If a d
 If a check in the `on` mode is unavailable, `doctor` ends with code 2. In a production infobase without
 `loadProject` with `executors.server = "yaxunit"`, unavailable YAxUnit admission (no `preinstalledTools = true` and
 no `ibcmd` for a file infobase) makes YAxUnit-dependent checks unavailable with `reasonCode` `base-check-failed` —
-the same as in `gate`.
+the same as in `gate`. The `yaxunit-admission` environment row is shown only where admission to the production
+infobase is needed: an infobase copy, a project extension and `loadProject = true` do not show it.
 
 For `platform-api`, OTK indexes the syntax assistant help by itself from the installed platforms (a few seconds on the
 first access; if the `.hbk` files have changed, the index is rebuilt). If there is no version of its own, the index

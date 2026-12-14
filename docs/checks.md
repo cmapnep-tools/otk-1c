@@ -39,6 +39,8 @@ COM, даже если COM-проба модуля не строится; фла
 Недоступна проверка в режиме `on` — `doctor` завершается с кодом 2. В рабочей базе без `loadProject` при
 `executors.server = "yaxunit"` недоступный допуск YAxUnit (нет `preinstalledTools = true` и `ibcmd` для файловой
 ИБ) делает проверки, которым нужен YAxUnit, недоступными с `reasonCode` `base-check-failed` — как и при `gate`.
+Строка окружения `yaxunit-admission` показывается только там, где допуск к рабочей базе нужен: при копии ИБ,
+расширении проекта и `loadProject = true` её нет.
 
 `extcheck` запускает режим обычного клиента (`-ThickClientOrdinaryApplication`), только когда у проверяемых модулей
 есть контекст `OrdinaryClient` (флаг `ClientOrdinaryApplication` в конфигурации обычного приложения), и засчитывает

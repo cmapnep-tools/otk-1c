@@ -79,6 +79,7 @@ class Plan(TypedDict):
     head: str
     headSha: str | None
     inputDigest: NotRequired[str]       # рабочее дерево git или каталоги: отпечаток содержимого входов
+    inputPaths: NotRequired[list[str]]  # прочитанные collect пути-входы (описания, конфигурация), отпечаток сверяет их
     sourceFormat: str
     source: str
     scriptVariant: str

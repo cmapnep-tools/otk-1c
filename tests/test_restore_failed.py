@@ -23,15 +23,16 @@ class FakeSession:
 
 
 class UserBaseRunTest(unittest.TestCase):
-    def play(self, failed, run=None):
+    def play(self, failed, run=None, env=None, plan=None):
         written = {}
-        cfg = {"environment": {"connection": "/FD:/base"}}
+        cfg = {"environment": env or {"connection": "/FD:/base"}}
         with mock.patch.object(runner.userbase, "Session", lambda *a: FakeSession(failed)), \
                 mock.patch.object(runner, "Platform"), \
                 mock.patch.object(runner.model, "with_dependents", lambda plan, static: plan), \
                 mock.patch.object(runner, "_run", run or (lambda *a, **k: {"notes": [], "results": []})), \
                 mock.patch.object(runner, "write", lambda d, out, gate, plan: written.update(out) or out):
-            runner.run(Path("."), {}, cfg, Path("."), Path("."), log=lambda m: None, gate=mock.Mock())
+            runner.run(Path("."), {} if plan is None else plan, cfg, Path("."), Path("."),
+                       log=lambda m: None, gate=mock.Mock())
         return written
 
     def test_restored(self):
@@ -59,6 +60,15 @@ class UserBaseRunTest(unittest.TestCase):
         with self.assertRaises(InfraError) as e:
             self.play([], broken)
         self.assertEqual(e.exception.code, "platform-failed")
+
+    def test_base_notes_for_load_project_with_base_dir(self):
+        plan = {"baseDir": "было", "modules": []}
+        out = self.play([], env={"connection": "/FD:/base", "loadProject": True}, plan=plan)
+        self.assertTrue(any("рабочая база считается содержащей выгрузку «было»" in note
+                            for note in out["notes"]))
+        self.assertIn("рабочая база восстановлена", out["notes"])
+        out = self.play([], env={"connection": "/FD:/base"}, plan=plan)
+        self.assertFalse(any("считается" in note for note in out["notes"]))
 
 
 class FakePt:

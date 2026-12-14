@@ -50,9 +50,12 @@ def environment(cfg):
     out["yaxunit"] = (bool(cfe and Path(cfe).exists()), cfe or "не задан (--yaxunit; ОТК его не скачивает)")
     if env.get("connection") and env.get("preinstalledTools") is True:
         out["yaxunit"] = (True, "предустановленные YAxUnit и otk по настройке, проверяются при запуске")
-    if env.get("executors", {}).get("server", "auto") == "yaxunit":
+    needs_admission = bool(env.get("connection") and not env.get("loadProject")
+                           and not (cfg.get("project") or {}).get("extension"))
+    if env.get("executors", {}).get("server", "auto") == "yaxunit" and needs_admission:
         # наличие YAxUnit и готовность допуска через него — разные вещи: без preinstalledTools и ibcmd для
-        # файловой ИБ пробы YAxUnit доступны, а допуск к рабочей базе (КонфигурацияИзменена) — нет
+        # файловой ИБ пробы YAxUnit доступны, а допуск к рабочей базе (КонфигурацияИзменена) — нет.
+        # В копии ИБ, расширении проекта и при loadProject = true допуск к рабочей базе не нужен — строки нет.
         preinstalled = bool(env.get("connection") and env.get("preinstalledTools") is True)
         ibcmd_ok = bool(version) and platform.ibcmd_installed(bin_dir) and platform.ib_path(env) is not None
         if preinstalled:

@@ -43,12 +43,17 @@ updates; for `scaffold` the external draft command is not run.
 (in Russian)); `--full` — the whole one.
 
 The plan of `collect --worktree` and `collect --dir --base-dir` is bound to the diff and content of its inputs
-(`inputDigest` fingerprint): if the working tree or the “before”/“after” directories changed after `collect` —
-another file list (deletion, addition, rename), the content of an already changed file (including in “before”), a
-directory is unavailable or gone even with an empty diff — `run` with such a plan rejects the probes before loading
-the infobase (`input-changed`) and asks to recompute the plan (`otk collect`). A plan without an input fingerprint
-(older version) is not silently accepted: run `collect` again. `gate --worktree` snapshots the working tree into a
-commit and does not depend on later edits.
+(`inputDigest` fingerprint over changed files and the inputs `collect` actually read — the configuration file,
+object and form descriptions such as `CommonModules/*.xml`, `*.mdo`, including files outside the diff and files
+changed identically in “before” and “after”): if the working tree or the “before”/“after” directories changed after
+`collect` — another file list (deletion, addition, rename), the content of an already changed file or of metadata
+the plan depends on (including in “before”), a directory is unavailable or gone even with an empty diff — `run` with
+such a plan rejects the probes before loading the infobase (`input-changed`) and asks to recompute the plan (`otk
+collect`). The fingerprint covers regular files only (a symlink to a regular file is hashed by its target); a
+directory, FIFO, device or socket is not opened and gives a type marker. For Git the working-tree fingerprint
+checks the consulted files on disk (including untracked descriptions), while `baseSha` pins “before”. A plan
+without an input fingerprint (`inputDigest`/`inputPaths`, older version) is not silently accepted: run `collect`
+again. `gate --worktree` snapshots the working tree into a commit and does not depend on later edits.
 
 ## Command line only
 
