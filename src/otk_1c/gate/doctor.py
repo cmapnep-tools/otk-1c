@@ -116,6 +116,11 @@ def result(cfg):
     have = {k: ok for k, (ok, _) in found.items()}
     # копия ИБ без платформы бесполезна; на Linux платформе нужен ещё дисплей (Xvfb)
     have["ib"] = have["ib"] and have["platform"] and have.get("display", True)
+    env_cfg = cfg.get("environment") or {}
+    # допуск YAxUnit к рабочей базе нужен, только когда прогон идёт в неё без loadProject (и не для расширения)
+    admission_block = bool(found.get("yaxunit-admission") and not found["yaxunit-admission"][0]
+                           and env_cfg.get("connection") and not env_cfg.get("loadProject")
+                           and not (cfg.get("project") or {}).get("extension"))
     env = []
     for name, (ok, detail) in found.items():
         row = {"name": name, "ok": ok, "detail": detail}
@@ -127,6 +132,9 @@ def result(cfg):
     rows = []
     for c in CHECKS:
         lacking = missing_keys(c.name, have)
+        if admission_block and any(
+                "yaxunit" in (need if isinstance(need, tuple) else (need,)) for need in c.needs):
+            lacking = [*lacking, ("yaxunit-admission",)]
         row = {"name": c.name, "title": c.title, "mode": mode[c.name],
                "state": "off" if mode[c.name] == "off" else "unavailable" if lacking else "available"}
         if row["state"] == "unavailable":

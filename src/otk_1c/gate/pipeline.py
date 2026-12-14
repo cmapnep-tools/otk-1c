@@ -450,6 +450,8 @@ def _gate_run(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, log: mode
     cfg = {**cfg, "project": dict(cfg["project"])}
     parent_check, parent_digest, opts = _capture_parent(repo, cfg, parent, opts, leases)
     run_dir.mkdir(parents=True, exist_ok=True)
+    if opts.vendor and cfg["project"].get("extension"):
+        ib_tools.check_name(cfg["project"]["extension"], what="расширение проекта")
     vendor_prep = vendor_mod.prepare(cfg, run_dir, log=log) if opts.vendor else None
     if vendor_prep:
         opts = dataclasses.replace(opts, head_dir=str(vendor_prep["head"]), base_dir=str(vendor_prep["base"]))

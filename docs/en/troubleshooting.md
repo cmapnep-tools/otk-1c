@@ -16,9 +16,11 @@
   repository: `OTK_RUN_DIR=D:/otk` or `environment.runDir`; OTK warns about a `runDir` inside the working tree.
 - **“1C platform not found”** — set `environment.platform` or `OTK_PLATFORM` (the `bin` directory).
 - **“plan inputs changed after collect”** — the plan was saved for `--worktree` or `--dir` with `--base-dir`, and the
-  sources or directories changed after `collect`: `run` rejects the probes before loading the infobase
-  (`input-changed`). Recompute the plan (`otk collect`) or run `gate --worktree` — it snapshots the working tree into
-  a commit and does not depend on later edits.
+  sources or directories changed after `collect`: another file list (deletion, addition, rename), the content of an
+  already changed file (including in “before”), a directory is unavailable or gone (even with an empty diff), or the
+  plan was saved by an older version without the `inputDigest` fingerprint. `run` rejects the probes before loading
+  the infobase (`input-changed`). Recompute the plan (`otk collect`) or run `gate --worktree` — it snapshots the
+  working tree into a commit and does not depend on later edits.
 - **“matches an OTK service extension”** — `project.extension` or a scenario extension is named `otk`, `YAXUNIT`,
   `otk_check`, `otkc_control` or `otk_avail` (case-insensitive): OTK would overwrite or delete it when returning the
   production infobase, so the run is rejected with a settings error (`config-invalid`) before any load. Use another

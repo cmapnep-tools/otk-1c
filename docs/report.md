@@ -52,7 +52,9 @@
 `reasonCode` и `message`. `dbAdmission` содержит только поля схемы: `provider` (`null`, `com`, `yaxunit`),
 `revision` (`present`, `mismatch`, `unknown`, `vendor`), `application` (`applied`, `pending`, `unknown`,
 `not-checked`), счётчики `compared`, `mismatched`, `unchecked` и `reasonCode` (`null`, `revision-missing`,
-`base-not-applied`, `base-check-failed`); прочие поля и неверные значения отбрасываются.
+`base-not-applied`, `base-check-failed`). `dbAdmission` публикуется только объектом целиком по схеме (все
+обязательные поля и допустимые значения), иначе поле опускается целиком; строковое или иное неполное значение
+в `run.json` сводку не ломает, явные блоки `notChecked` и код 2 сохраняются.
 
 Сериализатор и текстовые форматтеры отбрасывают неизвестные поля, маскируют пароли и строки соединения, включая
 значения в JSON-фрагментах. Полный текст

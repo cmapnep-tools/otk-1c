@@ -37,8 +37,8 @@ class PlanInputsTest(unittest.TestCase):
     def tearDown(self):
         rmtree_force(self.tmp)
 
-    def git_repo(self):
-        repo = self.tmp / "repo"
+    def git_repo(self, name="repo"):
+        repo = self.tmp / name
         run(self.tmp, "init", "-q", "-b", "master", repo.name)
         run(repo, "config", "user.email", "t@t")
         run(repo, "config", "user.name", "t")
@@ -71,6 +71,122 @@ class PlanInputsTest(unittest.TestCase):
         self.assertIn("otk collect", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
         self.assertFalse((plan_path.parent / "run.json").exists())
+
+    def test_worktree_plan_rejects_same_file_second_edit(self):
+        repo, src = self.git_repo()
+        plan = collect.collect(repo, "HEAD", gitdiff.WORKTREE, "src/cf", ["Server"])
+        self.assertIn("inputDigest", plan)
+        changes.verify_plan_inputs(repo, plan)
+        write(src, M_PATH, HEAD_MODULE + "\n// повторная правка\n")   # тот же путь, другое содержимое
+        with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")):
+            with self.assertRaises(InfraError) as error:
+                runner.run(repo, plan, self.cfg, self.tmp / "run", repo, log=lambda *_a: None)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("содержимое", str(error.exception))
+        self.assertIn("otk collect", str(error.exception))
+
+    def test_dir_plan_rejects_same_file_second_edit(self):
+        old, new = self.tmp / "old", self.tmp / "new"
+        fill_dirs(old, BASE_MODULE, B_MODULE)
+        fill_dirs(new, HEAD_MODULE, B_MODULE)
+        plan = collect.collect_dirs(old, new, ["Server"])
+        changes.verify_plan_inputs(self.tmp, plan)
+        write(new, M_PATH, HEAD_MODULE + "\n// вторая правка\n")      # путь тот же, содержимое другое
+        with self.assertRaises(InfraError) as error:
+            changes.verify_plan_inputs(self.tmp, plan)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("содержимое", str(error.exception))
+        write(new, M_PATH, HEAD_MODULE)
+        write(old, M_PATH, BASE_MODULE + "\n// правка «было»\n")      # тот же набор путей, другое «было»
+        with self.assertRaises(InfraError) as error:
+            changes.verify_plan_inputs(self.tmp, plan)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("содержимое", str(error.exception))
+
+    def test_plan_without_input_digest_is_not_silently_accepted(self):
+        repo, _ = self.git_repo()
+        plan = collect.collect(repo, "HEAD", gitdiff.WORKTREE, "src/cf", ["Server"])
+        legacy = {k: v for k, v in plan.items() if k != "inputDigest"}
+        with self.assertRaises(InfraError) as error:
+            changes.verify_plan_inputs(repo, legacy)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("без отпечатка", str(error.exception))
+        old, new = self.tmp / "old", self.tmp / "new"
+        fill_dirs(old, BASE_MODULE, B_MODULE)
+        fill_dirs(new, HEAD_MODULE, B_MODULE)
+        dir_plan = collect.collect_dirs(old, new, ["Server"])
+        dir_legacy = {k: v for k, v in dir_plan.items() if k != "inputDigest"}
+        with self.assertRaises(InfraError) as error:
+            changes.verify_plan_inputs(self.tmp, dir_legacy)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("без отпечатка", str(error.exception))
+
+    def test_dir_plan_rejects_removed_added_renamed_files(self):
+        for mutation in ("delete", "add", "rename"):
+            with self.subTest(mutation=mutation):
+                old = self.tmp / f"old-{mutation}"
+                new = self.tmp / f"new-{mutation}"
+                fill_dirs(old, BASE_MODULE, B_MODULE)
+                fill_dirs(new, HEAD_MODULE, B_MODULE)
+                plan = collect.collect_dirs(old, new, ["Server"])
+                if mutation == "delete":
+                    (new / M_PATH).unlink()
+                elif mutation == "add":
+                    write(new, "CommonModules/Новый.xml", FLAGS)
+                    write(new, "CommonModules/Новый/Ext/Module.bsl", HEAD_MODULE)
+                else:
+                    write(new, "CommonModules/М2.xml", FLAGS)
+                    target = new / "CommonModules/М2/Ext/Module.bsl"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    (new / M_PATH).rename(target)
+                    (new / "CommonModules/М.xml").unlink()
+                with self.assertRaises(InfraError) as error:
+                    changes.verify_plan_inputs(self.tmp, plan)
+                self.assertEqual(error.exception.code, "input-changed")
+                self.assertIn("изменились", str(error.exception))
+
+    def test_worktree_plan_rejects_removed_added_renamed_files(self):
+        for mutation in ("delete", "add", "rename"):
+            with self.subTest(mutation=mutation):
+                repo, src = self.git_repo(f"repo-{mutation}")
+                plan = collect.collect(repo, "HEAD", gitdiff.WORKTREE, "src/cf", ["Server"])
+                if mutation == "delete":
+                    (src / M_PATH).unlink()
+                elif mutation == "add":
+                    write(src, "CommonModules/Новый.xml", FLAGS)
+                    write(src, "CommonModules/Новый/Ext/Module.bsl", HEAD_MODULE)
+                    run(repo, "add", "-A")
+                else:
+                    write(src, "CommonModules/М2.xml", FLAGS)
+                    target = src / "CommonModules/М2/Ext/Module.bsl"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    (src / M_PATH).rename(target)
+                    (src / "CommonModules/М.xml").unlink()
+                    run(repo, "add", "-A")
+                with self.assertRaises(InfraError) as error:
+                    changes.verify_plan_inputs(repo, plan)
+                self.assertEqual(error.exception.code, "input-changed")
+
+    def test_empty_dir_diff_still_requires_existing_dirs(self):
+        old, new = self.tmp / "old", self.tmp / "new"
+        fill_dirs(old, BASE_MODULE, B_MODULE)
+        fill_dirs(new, BASE_MODULE, B_MODULE)
+        plan = collect.collect_dirs(old, new, ["Server"])
+        self.assertEqual(changes.current_changes(self.tmp, plan), [])
+        head_only = collect.collect_dirs(None, new, ["Server"])
+        changes.verify_plan_inputs(self.tmp, plan)
+        changes.verify_plan_inputs(self.tmp, head_only)
+        rmtree_force(old)
+        with self.assertRaises(InfraError) as error:
+            changes.verify_plan_inputs(self.tmp, plan)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("недоступен", str(error.exception))
+        rmtree_force(new)
+        for candidate in (plan, head_only):
+            with self.assertRaises(InfraError) as error:
+                changes.verify_plan_inputs(self.tmp, candidate)
+            self.assertEqual(error.exception.code, "input-changed")
+            self.assertIn("недоступен", str(error.exception))
 
     def test_unchanged_worktree_plan_runs(self):
         repo, _ = self.git_repo()

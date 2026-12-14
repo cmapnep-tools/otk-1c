@@ -119,6 +119,37 @@ class EnvironmentTest(unittest.TestCase):
             found = doctor.environment({"environment": {**base, "connection": "/Fbase"}})
             self.assertTrue(found["yaxunit-admission"][0])
 
+    def test_doctor_accounts_for_yaxunit_admission_in_working_base(self):
+        """server = yaxunit и рабочая база без loadProject: без допуска YAxUnit обязательная проверка
+        недоступна (код 2); с loadProject допуск не нужен."""
+        from otk_1c import config
+
+        found = {
+            "python": (True, "3.12"), "git": (True, "git"), "platform": (True, "8.3.27"),
+            "ib": (True, "/Sserver\\base"), "yaxunit": (True, "YAxUnit.cfe"),
+            "yaxunit-admission": (False, "допуск YAxUnit недоступен"),
+            "com": (False, "отключён настройкой"), "analyzer": (True, "bslls"), "help": (False, "нет"),
+            "availability": (True, "таблица"),
+        }
+        base = {"executors": {"server": "yaxunit"}, "connection": "/Sserver\\base"}
+        mode = {n: "off" for n in checks.BY_NAME} | {"probes-client": "on"}
+        cfg = config._merge(config.DEFAULTS, {"project": {}, "environment": base, "checks": mode})
+        with mock.patch.object(doctor, "environment", return_value=found):
+            res = doctor.result(cfg)
+            self.assertEqual(res["code"], 2)
+            row = next(c for c in res["checks"] if c["name"] == "probes-client")
+            self.assertEqual(row["state"], "unavailable")
+            self.assertEqual(row["reasonCodes"], ["base-check-failed"])
+            self.assertTrue(any("допуск YAxUnit" in m for m in row["missing"]))
+            cfg_lp = config._merge(config.DEFAULTS, {"project": {},
+                                                     "environment": {**base, "loadProject": True},
+                                                     "checks": mode})
+            res = doctor.result(cfg_lp)
+            self.assertEqual(res["code"], 0)
+            self.assertEqual(next(c for c in res["checks"] if c["name"] == "probes-client")["state"], "available")
+            env_row = next(e for e in res["environment"] if e["name"] == "yaxunit-admission")
+            self.assertEqual(env_row["reasonCode"], "base-check-failed")
+
     def test_linux_display(self):
         """Linux: без дисплея (нет Xvfb и DISPLAY) копия ИБ бесполезна — пробы недоступны, статика доступна."""
         with tempfile.TemporaryDirectory() as tmp:

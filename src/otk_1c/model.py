@@ -78,6 +78,7 @@ class Plan(TypedDict):
     headDir: NotRequired[str | None]    # без git: проверяемая выгрузка
     head: str
     headSha: str | None
+    inputDigest: NotRequired[str]       # рабочее дерево git или каталоги: отпечаток содержимого входов
     sourceFormat: str
     source: str
     scriptVariant: str

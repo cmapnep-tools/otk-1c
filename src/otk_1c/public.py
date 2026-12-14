@@ -114,18 +114,30 @@ def _checkout_details(info):
     return details
 
 
-def _db_admission(info):
+def db_admission(info):
+    """Публичная проекция dbAdmission или None: публикуется только объект целиком по схеме summary.schema.json
+    (все обязательные поля и допустимые значения), иначе поле опускается целиком."""
+    if not isinstance(info, dict):
+        return None
     allowed = {
         "provider": (None, "com", "yaxunit"),
         "revision": ("present", "mismatch", "unknown", "vendor"),
         "application": ("applied", "pending", "unknown", "not-checked"),
         "reasonCode": (None, "revision-missing", "base-not-applied", "base-check-failed"),
     }
-    details = {key: info[key] for key, choices in allowed.items() if key in info and info.get(key) in choices}
+    details = {}
+    for key, choices in allowed.items():
+        if key in info:
+            if info[key] not in choices:
+                return None
+            details[key] = info[key]
     for key in ("compared", "mismatched", "unchecked"):
         value = info.get(key)
-        if type(value) is int and value >= 0:
-            details[key] = value
+        if type(value) is not int or value < 0:
+            return None
+        details[key] = value
+    if not all(key in details for key in ("revision", "application", "reasonCode")):
+        return None
     return details
 
 
@@ -133,10 +145,11 @@ def public_summary(summary):
     """Allowlist для публичной сводки: неизвестные поля и полный текст модулей не проходят."""
     out = {key: _public_value(value) for key, value in summary.items() if key in PUBLIC_SUMMARY_FIELDS}
     if "dbAdmission" in out:
-        if isinstance(summary.get("dbAdmission"), dict):
-            out["dbAdmission"] = _db_admission(summary["dbAdmission"])
-        else:
+        admission = db_admission(summary.get("dbAdmission"))
+        if admission is None:
             out.pop("dbAdmission")
+        else:
+            out["dbAdmission"] = admission
     if isinstance(summary.get("checkoutVerification"), dict):
         out["checkoutVerification"] = _checkout_details(summary["checkoutVerification"])
     out["findings"] = [
