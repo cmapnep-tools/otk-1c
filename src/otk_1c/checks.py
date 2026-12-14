@@ -108,10 +108,19 @@ class Gate:
         return self.mode[name] != "off" and name not in self.blocked
 
     def block(self, name: str, reason: str, code: str | None = None) -> None:
-        """Проверку в этом прогоне выполнять нельзя (reason — почему): решение как у failed, дальше — выключена."""
-        if self.enabled(name):
-            self.failed(name, reason, code)
-            self.blocked.add(name)
+        """Проверку в этом прогоне выполнять нельзя по состоянию базы (reason — почему): отдельный исход, не сбой
+        инфраструктуры — запись в «не проверено» с кодом причины в обоих режимах (on и auto), дальше выключена.
+        Настоящие сбои инфраструктуры идут через failed."""
+        if not self.enabled(name):
+            return
+        check = BY_NAME[name]
+        if not any(i["check"] == name for i in self.not_checked):
+            self.not_checked.append({"check": name, "what": f"проверка «{check.title}»", "file": None,
+                                     "line": None, "reason": f"{reason} — теряется: {check.loses}",
+                                     **({"reasonCode": code} if code else {})})
+        if self.mode[name] == "on":
+            self.announce(f"[checks] {name} = \"on\", но {reason}")
+        self.blocked.add(name)
 
     def lack(self, name: str, what: str, code: str | None = None) -> None:
         """Проверка нужна, но зависимости нет: on — сбой инфраструктуры, auto — «не проверено»."""
