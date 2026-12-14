@@ -152,32 +152,44 @@ RUNTIME = ("probes-server", "probes-client", "queries", "scenarios", "smoke")   
 def runtime_targets(plan, gate, env=None, platform=None, have=None, com_check=None):
     """Проверки RUNTIME, у которых есть фактические цели в плане, которые включены и чьи зависимости доступны:
     они реально исполнят код базы. Без запуска исполнителей и установки расширений — те же условия, что у
-    select исполнителей (Com.select/Probes.select/Smoke.select/Scenarios.select и Gate.ready). have — какие
-    зависимости есть ({"ib", "yaxunit", "com"}), com_check() — проверить COM-соединение (результат кешируется)."""
+    select исполнителей (Com.select/Com.run, Probes.select/run, build_items, Smoke.select, Scenarios.select и
+    Gate.ready). have — какие зависимости есть ({"ib", "yaxunit", "com"}), com_check() — проверить
+    COM-соединение (результат кешируется)."""
     available = list(plan.get("contextsAvailable") or ())
     modules = list(plan.get("modules") or ())
     ec_off = "ExternalConnection" not in available
     accessible = ([m for m in modules if m.get("contexts") != ["ExternalConnection"]]
                   if ec_off else modules)
 
-    def com_capable(m):
-        """Модуль исполняет COM: suitable-модуль или модуль внешнего соединения (Com.select/Com.run)."""
-        return bool(com.suitable(m)) or m.get("kind") == "ExternalConnectionModule"
+    def strategy(m):
+        return (m.get("probe") or {}).get("strategy")
 
-    def yax_capable(m):
-        """Модуль исполняет YAxUnit: needsPlainServerProbe или suitable вне контекста только внешнего соединения."""
+    def com_server_entry(m):
+        """Модуль входит в server Com.select: suitable, needsPlainServerProbe или модуль внешнего соединения.
+        При непустом server Com.run открывает сеанс (Connect), даже если COM-проба модуля не строится
+        (needsPlainServerProbe/session-start) — исполняется стартовый код базы."""
+        return (bool(com.suitable(m)) or bool(m.get("needsPlainServerProbe"))
+                or m.get("kind") == "ExternalConnectionModule")
+
+    def yax_server_entry(m):
+        """YAxUnit реально построит серверную пробу build_items по переданному модулю (server_plain):
+        стратегия должна давать серверный элемент — missing-method/create-object; needsPlainServerProbe сам
+        пробу не гарантирует, get-form строит только клиентский элемент, session-start идёт через
+        probes-client. needsPlainServerProbe-модуль передаёт Com.select, suitable вне контекста только
+        внешнего соединения — запасной путь Com.run."""
+        if strategy(m) not in ("missing-method", "create-object"):
+            return False
         return bool(m.get("needsPlainServerProbe")) or (
             bool(com.suitable(m)) and m.get("contexts") != ["ExternalConnection"])
 
-    server = any(com_capable(m) or yax_capable(m) for m in accessible)
-    com_server = any(com_capable(m) for m in accessible)
-    yax_server = any(yax_capable(m) for m in accessible)
+    com_server = any(com_server_entry(m) for m in accessible)
+    yax_server = any(yax_server_entry(m) for m in accessible)
     queries = any(q.get("complete") for q in plan.get("queries") or ())
-    session_start = any((m.get("probe") or {}).get("strategy") == "session-start"
+    session_start = any(strategy(m) == "session-start"
                         and m.get("kind") != "ExternalConnectionModule" for m in modules)
     client = bool(yaxunit.build_items(modules, [], set(), available) or session_start)
     present = {
-        "probes-server": server,
+        "probes-server": com_server or yax_server,
         "probes-client": client,
         "queries": queries,
         "scenarios": bool(plan.get("scenarios")),
@@ -192,24 +204,26 @@ def runtime_targets(plan, gate, env=None, platform=None, have=None, com_check=No
             have = {"ib": True, "yaxunit": True}
     ib_ok = bool(have.get("ib", True))
     yaxunit_ok = bool(have.get("yaxunit"))
+    yax_ok = ib_ok and yaxunit_ok
     enabled = {name: present[name] and gate.mode[name] != "off" for name in RUNTIME}
     # COM — по тем же условиям, что Com.select: внешнее соединение доступно, сервер не на YAxUnit и есть
-    # включённая цель probes-server/queries; проверяется, только когда от него зависит выполнимость цели
+    # включённая цель probes-server (любой непустой server) или полные queries; проверяется, только когда
+    # без него цель не доказана YAxUnit
     server_auto = env.get("executors", {}).get("server", "auto") != "yaxunit"
     com_ok = bool(have.get("com"))
+    yax_server_ok = yax_ok and yax_server
     need_com = not ec_off and server_auto and (
-        (enabled["probes-server"] and com_server and not (yaxunit_ok and yax_server))
-        or (enabled["queries"] and queries and not yaxunit_ok))
+        (enabled["probes-server"] and com_server and not yax_server_ok)
+        or (enabled["queries"] and queries and not yax_ok))
     if need_com and not com_ok:
         if com_check is not None:
             com_ok = bool(com_check())
         elif platform is not None and env:
             progid = env.get("comConnector") or com_progid(platform.bin)
             com_ok = bool(com.available(progid)[0])
-    com_exec = server_auto and not ec_off and com_ok
+    com_exec = not ec_off and server_auto and com_ok
     server_ok = ib_ok and ((com_exec and com_server) or (yaxunit_ok and yax_server))
     queries_ok = ib_ok and (yaxunit_ok or com_exec)
-    yax_ok = ib_ok and yaxunit_ok
     possible = {
         "probes-server": enabled["probes-server"] and server_ok,
         "probes-client": enabled["probes-client"] and yax_ok,

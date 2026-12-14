@@ -6,11 +6,16 @@
 проверки возвращать базу к прежнему виду: расширения, которые он поставил, — удалять, одноимённые прежние —
 возвращать из сохранённых `.cfe`; основная конфигурация по умолчанию не загружается. Занятая база — проверка
 не начинается. Перед намеченными пробами исполнения основной конфигурации без `loadProject` (проверки с
-фактическими целями, которые реально исполнят код базы зависимостями исполнителей: `ib`; COM — для
-`ExternalConnectionModule`, suitable-модулей, `queries` и фолбэка серверных модулей вне контекста только
-внешнего соединения; `yaxunit` по `environment.yaxunit` — для `needsPlainServerProbe`, `probes-client`,
-`scenarios`, `smoke` и фолбэка серверных проб/запросов без COM; COM проверяется по тем же условиям, что
-`Com.select`/`Gate.ready`, — `executors.server`, доступность `ExternalConnection`) ОТК SHALL проверять
+фактическими целями, которые реально исполнят код базы зависимостями исполнителей: `ib`; COM открывает сеанс
+(`Connect`) при любом непустом `server` `Com.select` — `suitable`, `needsPlainServerProbe` или
+`ExternalConnectionModule` — и для `queries` через COM, даже если COM-проба модуля не строится (исполняется
+старт сеанса), поэтому такие `probes-server`/`queries` требуют сверки; `yaxunit` по `environment.yaxunit` —
+для `probes-client`, `scenarios`, `smoke`, серверной пробы `build_items` (`missing-method`/`create-object` для
+переданных модулей: `needsPlainServerProbe` или suitable вне контекста только внешнего соединения) и фолбэка
+серверных проб/запросов без COM; флаг `needsPlainServerProbe` сам пробу YAxUnit не гарантирует — `get-form`
+строит только клиентскую, `session-start` — пробу старта сеанса через `probes-client`, `none` — без пробы;
+COM проверяется по тем же условиям, что `Com.select`/`Gate.ready`, — `executors.server`, доступность
+`ExternalConnection`) ОТК SHALL проверять
 подтверждение редакции в базе и применение конфигурации к БД (требование «Подтверждение редакции проекта в
 рабочей базе»); если проверка не пройдена, намеченные выполнимые пробы исполнения SHALL блокироваться, а прогон
 SHALL завершаться кодом 1 при ошибках статики, иначе кодом 2. Если выполнимых намеченных проверок исполнения
@@ -86,6 +91,26 @@ SHALL завершаться кодом 1 при ошибках статики, 
   `revision-missing`/`base-not-applied`; цель внешнего соединения остаётся штатным `skipped`/диагностикой
   (в `auto` и `on`), а `--vendor --connection` не получает ложный `base-not-applied`
 
+#### Scenario: COM-сеанс без COM-пробы требует сверки
+
+- **WHEN** в рабочей базе без `loadProject` изменён модуль с `needsPlainServerProbe`, стратегия которого не даёт
+  серверной пробы YAxUnit (`session-start` или `none`), либо модуль `ExternalConnectionModule`/suitable с
+  `contexts == ["ExternalConnection"]`, либо есть полный запрос; COM доступен, `executors.server != "yaxunit"`,
+  `ExternalConnection` доступен
+- **THEN** `probes-server`/`queries` намечены выполнимыми через COM (сеанс `Connect` исполняет старт сеанса),
+  сверка редакции идёт до сеанса (`/DumpConfigToFiles` раньше `Connect`), при расхождении сеанса нет и пробы
+  блокируются с `revision-missing`; это же верно для `--vendor --connection` (там проверяется
+  `КонфигурацияИзменена()` до сеанса)
+
+#### Scenario: Пустой список проб YAxUnit не запускает сверку
+
+- **WHEN** YAxUnit установлен, `executors.server = "yaxunit"`, включена `probes-server`, а изменённый модуль с
+  `needsPlainServerProbe` имеет стратегию `session-start`/`none` (или `get-form`), `probes-client` выключен
+- **THEN** `build_items` не строит серверной пробы: сверка редакции не запускается (нет `/DumpConfigToFiles`,
+  `revision-missing` и блокировки), остаётся штатная диагностика, при чистой статике код 0
+- **AND** `needsPlainServerProbe` с `missing-method`/`create-object` даёт серверную пробу YAxUnit и сверку;
+  `session-start` с включённым `probes-client` даёт цель `probes-client` (проба старта сеанса) и сверку
+
 ## ADDED Requirements
 
 ### Requirement: Подтверждение редакции проекта в рабочей базе
@@ -104,8 +129,13 @@ SHALL завершаться кодом 1 при ошибках статики, 
 Намеченными считаются включённые проверки `RUNTIME` (probes-server, probes-client, queries, scenarios, smoke),
 у которых есть фактические цели в плане и доступные зависимости исполнителей (та же выборка, что у
 исполнителей, без их запуска и установки расширений): для `probes-server` модули с `ExternalConnectionModule`
-или suitable с `contexts == ["ExternalConnection"]` исполняет только COM, `needsPlainServerProbe` — YAxUnit,
-suitable вне этого контекста — COM или YAxUnit; блокируются только намеченные выполнимые проверки. Пробы исполнения SHALL
+или suitable с `contexts == ["ExternalConnection"]` исполняет только COM; COM также открывает сеанс (`Connect`)
+для любого непустого `server` `Com.select` (`suitable`, `needsPlainServerProbe`, `ExternalConnectionModule`) и
+для `queries` через COM, даже если COM-проба модуля не строится; YAxUnit строит серверную пробу только по
+элементу `build_items` — `missing-method`/`create-object` для `needsPlainServerProbe` и suitable вне контекста
+только внешнего соединения (`needsPlainServerProbe` сам пробу не гарантирует: `get-form` — только клиентская,
+`session-start` — проба старта сеанса через `probes-client`, `none` — без пробы); блокируются только намеченные
+выполнимые проверки. Пробы исполнения SHALL
 выполняться только при совпадении
 изменённых файлов и `КонфигурацияИзменена() = Ложь`; иначе намеченные пробы SHALL блокироваться с `reasonCode`
 `revision-missing` (расхождение или неподтверждённая редакция), `base-not-applied` (`КонфигурацияИзменена()`)
