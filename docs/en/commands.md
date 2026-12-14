@@ -44,7 +44,9 @@ updates; for `scaffold` the external draft command is not run.
 
 A save between parsing and fingerprinting stops `collect` with `input-changed`.
 After checks finish, `gate --dir` verifies the plan inputs again. A mismatch produces exit code 2
-even on a later `report`. Standalone `run` verifies the inputs before writing results.
+even on a later `report`. Standalone `run` verifies the inputs before writing results; on a mismatch it
+replaces the previous green `run.json` with a negative one (`input-changed` in `infra` alongside preserved
+reasons such as `restore-failed`) so `report` does not show the old result.
 Rebuild the plan and retry. Verification does not lock files. A temporary change reverted between
 reads can go undetected. The `--vendor` mode uses its own dumps.
 

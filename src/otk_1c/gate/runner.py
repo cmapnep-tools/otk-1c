@@ -90,6 +90,16 @@ def check_names(plan, cfg):
             ib_tools.check_name(ext["name"], what="сценарное расширение")
 
 
+def _reject_input_change(run_dir, out, gate, plan, error):
+    """Отдельный run: входы разошлись с планом — записать отрицательный run.json вместо прежнего зелёного
+    результата того же плана. Причины из out (например, restore-failed) сохраняются, к ним добавляется
+    input-changed: report увидит сбой и не примет старый результат за свежий."""
+    invalid = {**(out or {}), "infra": list((out or {}).get("infra") or [])}
+    if not any(isinstance(item, dict) and item.get("reasonCode") == "input-changed" for item in invalid["infra"]):
+        invalid["infra"].append({"message": str(error), "reasonCode": "input-changed"})
+    return write(run_dir, invalid, gate, plan)
+
+
 def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None, *, defer_verify=False):
     """Шаг run. environment.connection — рабочая база пользователя (userbase.py): всё, что ОТК в неё
     поставил, после проверки возвращается к прежнему виду — и при сбое тоже. gate (checks.Gate) — какие
@@ -97,14 +107,25 @@ def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None, 
     gate = gate or checks.Gate(cfg)
     env = cfg["environment"]
     check_names(plan, cfg)
-    parent_root = config.parent_dir(repo, cfg)           # один разрешённый каталог для сверки и исполнения
-    changes_mod.verify_plan_inputs(repo, plan, parent=parent_root)
-    own, plan = plan, model.with_dependents(plan, static)       # run.json — с отпечатком плана collect
+    own = plan
+    try:
+        parent_root = config.parent_dir(repo, cfg)       # один разрешённый каталог для сверки и исполнения
+        changes_mod.verify_plan_inputs(repo, plan, parent=parent_root)
+    except InfraError as e:
+        if not defer_verify and e.code == "input-changed" and (Path(run_dir) / "run.json").exists():
+            _reject_input_change(run_dir, None, gate, own, e)
+        raise
+    plan = model.with_dependents(plan, static)       # run.json — с отпечатком плана collect
 
     def finish(out):
         # В gate финальная сверка выполняется после designer, здесь — после восстановления ИБ.
         if not defer_verify:
-            changes_mod.verify_plan_inputs(repo, own, parent=config.parent_dir(repo, cfg))
+            try:
+                changes_mod.verify_plan_inputs(repo, own, parent=parent_root)
+            except InfraError as e:
+                if e.code == "input-changed":
+                    _reject_input_change(run_dir, out, gate, own, e)
+                raise
         return write(run_dir, out, gate, own)
 
     if not env.get("connection"):

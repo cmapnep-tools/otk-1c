@@ -699,7 +699,117 @@ class PlanInputsTest(unittest.TestCase):
         with mock.patch.object(runner, "_run", save), self.assertRaises(InfraError) as error:
             runner.run(self.tmp, plan, self.cfg, self.tmp / "run", new, gate=checks.Gate(self.cfg))
         self.assertEqual(error.exception.code, "input-changed")
-        self.assertFalse((self.tmp / "run/run.json").exists())
+        invalid = json.loads((self.tmp / "run/run.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["reasonCode"] for item in invalid["infra"]], ["input-changed"])
+        self.assertIn("otk collect", invalid["infra"][0]["message"])
+
+    def test_standalone_report_rejects_old_green_after_input_change(self):
+        """Успешный run --plan, затем повторный run с изменением входа во время пробы: отрицательный run.json
+        заменяет прежний зелёный результат, и report на том же каталоге даёт код 2 и причину input-changed."""
+        repo = self.tmp / "standalone-repo"
+        repo.mkdir()
+        old, new = self.tmp / "standalone-old", self.tmp / "standalone-new"
+        fill_dirs(old, BASE_MODULE, B_MODULE)
+        fill_dirs(new, HEAD_MODULE, B_MODULE)
+        run_dir = self.tmp / "standalone-run"
+        run_dir.mkdir()
+        plan_path = run_dir / "otk.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["collect", "--repo", str(repo), "--dir", str(new), "--base-dir", str(old),
+                             "--out", str(plan_path)])
+        self.assertEqual(code, 0)
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        self.assertIn(M_PATH, [m["path"] for m in plan["modules"]])
+        status = {"executor": "com", "kind": "probe", "module": M_PATH, "owner": None, "context": "Server",
+                  "outcome": "ok", "message": "", "line": None}
+        good = {**EMPTY_RUN, "results": [status]}
+        with mock.patch.object(runner, "_run", return_value=dict(good)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["run", "--repo", str(repo), "--plan", str(plan_path)])
+        self.assertEqual(code, 0)
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["report", "--repo", str(repo), "--run-dir", str(run_dir), "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["summary"]["code"], 0)
+
+        def save(*args, **kwargs):
+            write(old, M_PATH, BASE_MODULE + "\n// changed")
+            return dict(good)
+
+        with mock.patch.object(runner, "_run", save), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["run", "--repo", str(repo), "--plan", str(plan_path)])
+        self.assertEqual(code, 2)
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertIn("otk collect", err.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["report", "--repo", str(repo), "--run-dir", str(run_dir), "--json"])
+        self.assertEqual(code, 2)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["code"], 2)
+        infra = result["summary"]["infra"]
+        self.assertIn("input-changed", [item["reasonCode"] for item in infra])
+        self.assertTrue(any("otk collect" in item["message"] for item in infra
+                            if item["reasonCode"] == "input-changed"))
+
+    def test_standalone_restore_failed_survives_input_change(self):
+        """Сбой восстановления рабочей базы и изменение входа в одном отдельном run: в run.json и отчёте
+        сохраняются обе причины — restore-failed и input-changed."""
+        old, new = self.tmp / "both-old", self.tmp / "both-new"
+        fill_dirs(old, BASE_MODULE, B_MODULE)
+        fill_dirs(new, HEAD_MODULE, B_MODULE)
+        plan = collect.collect_dirs(old, new, ["Server"])
+        run_dir = self.tmp / "both-run"
+        run_dir.mkdir()
+        (run_dir / "otk.json").write_text(collect.dumps(plan), encoding="utf-8")
+        session = mock.Mock()
+        session.unrestored = []
+
+        def restore():
+            session.unrestored = ["demo"]
+            return "РАБОЧАЯ БАЗА НЕ ВОССТАНОВЛЕНА ПОЛНОСТЬЮ: demo"
+
+        session.restore.side_effect = restore
+        cfg = config._merge(self.cfg, {"environment": {"connection": "/FD:/base"}})
+
+        def save(*args, **kwargs):
+            write(old, M_PATH, BASE_MODULE + "\n// changed")
+            return dict(EMPTY_RUN)
+
+        with mock.patch.object(runner.userbase, "Session", lambda *a: session), \
+                mock.patch.object(runner, "Platform"), mock.patch.object(runner, "_run", save):
+            with self.assertRaises(InfraError) as error:
+                runner.run(self.tmp, plan, cfg, run_dir, new, log=lambda _: None)
+        self.assertEqual(error.exception.code, "input-changed")
+        saved = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual({item["reasonCode"] for item in saved["infra"]}, {"restore-failed", "input-changed"})
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["report", "--repo", str(self.tmp), "--run-dir", str(run_dir), "--json"])
+        self.assertEqual(code, 2)
+        infra = json.loads(out.getvalue())["summary"]["infra"]
+        self.assertEqual({item["reasonCode"] for item in infra}, {"restore-failed", "input-changed"})
+
+    def test_standalone_parent_disappears_during_run_is_input_changed(self):
+        """Исчезновение родителя во время отдельного run даёт input-changed, а не no-parent: финальная сверка
+        использует уже разрешённый каталог родителя."""
+        parent, ext = self.tmp / "gone-parent", self.tmp / "gone-ext"
+        write(parent, "Configuration.xml", CONFIG)
+        write(parent, "CommonModules/М.xml", CLIENT_FLAGS)
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, M_PATH, HEAD_MODULE)
+        plan = collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=parent)
+        cfg = config._merge(self.cfg, {"project": {"parent": str(parent)}})
+
+        def save(*args, **kwargs):
+            rmtree_force(parent)
+            return dict(EMPTY_RUN)
+
+        with mock.patch.object(runner, "_run", save):
+            with self.assertRaises(InfraError) as error:
+                runner.run(self.tmp, plan, cfg, self.tmp / "gone-run", self.tmp, log=lambda _: None)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("не совпадает", str(error.exception))
 
     def test_gate_worktree_plan_uses_snapshot(self):
         repo, src = self.git_repo()
