@@ -171,6 +171,7 @@ class RunContext:
     covered: dict = field(default_factory=dict)  # {путь модуля: frozenset контекстов}, проверенных extcheck
     ext_contexts: frozenset = frozenset()      # контексты, в которых extcheck эту проверку выполнил
     designer_dump: str | None = None  # исходники EDT: выгрузка экспорта, загруженная сборкой (build: результат "dump")
+    com_probe: tuple[bool, str] | None = None  # кеш результата com.available(progid) на прогон
 
     @property
     def env(self) -> dict:

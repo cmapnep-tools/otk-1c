@@ -110,8 +110,11 @@ def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_a
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     src = plan["source"]
     lay = layout.get(plan.get("sourceFormat"))
+    extension = bool(cfg["project"].get("extension"))
     parent_path = config.parent_dir(repo, cfg, parent_arg)
-    parent = str(parent_path) if parent_path else None
+    # parent (основная конфигурация) — только для расширения; у основной конфигурации он не участвует в
+    # статике, индексе, read_parent и анализаторах (как и в проверке формата в шаге run)
+    parent = str(parent_path) if parent_path and extension else None
     t0 = time.time()
     head_sha = plan.get("headSha")
     index_cache_dir = index_cache_dir or run_dir / "cache"
@@ -175,7 +178,7 @@ def _static_step(repo: Path, cfg: dict, run_dir: Path, plan_path: Path, parent_a
                                                modules=source.modules if source else None)
                           if metadata else ({}, []))
     findings.extend(dep_findings)
-    _finish_builtin_findings(findings, cfg["project"].get("extension") and not parent, gate, src)
+    _finish_builtin_findings(findings, extension and not parent, gate, src)
     known = {m["path"] for m in plan["modules"]}
     dependents = []
     for rel, lines in sorted(deps.items()):

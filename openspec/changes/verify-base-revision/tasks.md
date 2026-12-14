@@ -19,3 +19,8 @@
   пустые `queries`/`smoke`/`scenarios` без выгрузки и блокировок, приоритет ошибки статики в auto и on, сбой
   частичной выгрузки и `restore-failed` дают код 2 даже при ошибках статики.
 - [x] 2.3 Документация и OpenSpec; unittest, ruff, mypy, openspec validate.
+- [x] 2.5 Границы зависимостей и `parent`: тесты `gate_run`/`_run` для `smoke`/`queries` без YAxUnit и
+  `ExternalConnection`, `--vendor --connection`, формата `parent` новее платформы и `metadata-ref` по объекту
+  только из `parent` у основной конфигурации; существующие тесты расширения с `parent` зелёные.
+- [x] 2.6 Документация: исключение про COM для `КонфигурацияИзменена()`, `not-checked` при блоке базы в `on`
+  (ориентир CI — код выхода), сверка только выполнимых проверок.
