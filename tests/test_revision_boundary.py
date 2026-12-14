@@ -202,10 +202,11 @@ class RevisionBoundaryTest(unittest.TestCase):
         """Устаревший parent не подменяет проверяемую редакцию: новая правка отличается от базы — код 2."""
         for parent in (False, True):
             with self.subTest(parent=parent):
-                res, called, calls, _ = self.gate_run(parent=parent)
+                res, called, calls, changed = self.gate_run(parent=parent)
                 self.assertFalse(called)
                 self.assertEqual(res["code"], 2)
                 self.assertIn("/DumpConfigToFiles", calls)
+                self.assertEqual(changed, [])
                 self.assertEqual([i["reasonCode"] for i in res["notChecked"]], ["revision-missing"])
 
     def test_matching_source_with_stale_parent_is_present(self):
@@ -495,6 +496,7 @@ class RevisionBoundaryTest(unittest.TestCase):
                 self.assertEqual(res["code"], 2, res)
                 self.assertIsNotNone(self.first_call(calls, "/DumpConfigToFiles"))
                 self.assertIsNone(self.first_call(calls, "com.run"))
+                self.assertIsNone(self.first_call(calls, "db_config_changed"))
                 self.assertEqual([i.get("reasonCode") for i in res["notChecked"] + res["infra"]
                                   if i.get("reasonCode")], ["revision-missing"])
 
@@ -505,14 +507,25 @@ class RevisionBoundaryTest(unittest.TestCase):
         old_files = {"Configuration.xml": CONFIG, "CommonModules/М.xml": FLAGS, MODULE: BASE_MODULE,
                      "Ext/ExternalConnectionModule.bsl": ec_old}
         new_files = {**old_files, "Ext/ExternalConnectionModule.bsl": ec_new}
-        res, calls = self.gate_real(files_old=old_files, files_new=new_files,
-                                    checks_cfg={"probes-server": "auto"}, with_yaxunit=True,
-                                    server_mode="auto", com_available=True, db_matches_source=True)
-        self.assertEqual(res["code"], 0, res)
-        dump, com_run = self.first_call(calls, "/DumpConfigToFiles"), self.first_call(calls, "com.run")
-        self.assertIsNotNone(dump, calls)
-        self.assertIsNotNone(com_run, calls)
-        self.assertLess(dump, com_run)
+        for matches in (True, False):
+            with self.subTest(com_only_matches=matches):
+                res, calls = self.gate_real(files_old=old_files, files_new=new_files,
+                                            checks_cfg={"probes-server": "auto"}, with_yaxunit=True,
+                                            server_mode="auto", com_available=True,
+                                            db_matches_source=matches)
+                if matches:
+                    self.assertEqual(res["code"], 0, res)
+                    dump, com_run = self.first_call(calls, "/DumpConfigToFiles"), self.first_call(calls, "com.run")
+                    self.assertIsNotNone(dump, calls)
+                    self.assertIsNotNone(com_run, calls)
+                    self.assertLess(dump, com_run)
+                else:
+                    self.assertEqual(res["code"], 2, res)
+                    self.assertIsNotNone(self.first_call(calls, "/DumpConfigToFiles"))
+                    self.assertIsNone(self.first_call(calls, "com.run"))
+                    self.assertIsNone(self.first_call(calls, "db_config_changed"))
+                    self.assertEqual([i.get("reasonCode") for i in res["notChecked"] + res["infra"]
+                                      if i.get("reasonCode")], ["revision-missing"])
         query_old = BASE_MODULE
         query_new = BASE_MODULE.replace("А = 1;", 'Т = "ВЫБРАТЬ 1 КАК П";')
         old_files, new_files = self.common_files(FLAGS, query_old, query_new)
@@ -532,6 +545,7 @@ class RevisionBoundaryTest(unittest.TestCase):
                     self.assertEqual(res["code"], 2, res)
                     self.assertIsNotNone(self.first_call(calls, "/DumpConfigToFiles"))
                     self.assertIsNone(self.first_call(calls, "com.run"))
+                    self.assertIsNone(self.first_call(calls, "db_config_changed"))
                     self.assertEqual([i.get("reasonCode") for i in res["notChecked"] + res["infra"]
                                       if i.get("reasonCode")], ["revision-missing"])
 
@@ -576,6 +590,7 @@ class RevisionBoundaryTest(unittest.TestCase):
         self.assertEqual([i.get("check") for i in res["notChecked"] + res["infra"]
                           if i.get("reasonCode") == "revision-missing"], ["probes-client"])
         self.assertIsNone(self.first_call(calls, "yaxunit.run"))
+        self.assertIsNone(self.first_call(calls, "db_config_changed"))
 
     def test_needs_plain_yaxunit_server_probe_checks_revision(self):
         """needsPlainServerProbe + missing-method/create-object: YAxUnit строит серверную пробу —
@@ -604,6 +619,7 @@ class RevisionBoundaryTest(unittest.TestCase):
                         self.assertEqual(res["code"], 2, res)
                         self.assertIsNotNone(self.first_call(calls, "/DumpConfigToFiles"))
                         self.assertIsNone(self.first_call(calls, "yaxunit.run"))
+                        self.assertIsNone(self.first_call(calls, "db_config_changed"))
                         self.assertEqual([i.get("check") for i in res["notChecked"] + res["infra"]
                                           if i.get("reasonCode") == "revision-missing"], ["probes-server"])
 
