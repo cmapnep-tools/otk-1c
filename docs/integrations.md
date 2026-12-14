@@ -39,10 +39,14 @@ CI проверять приходится там, где работает ра�
   инфраструктуры с настоящей причиной, а не `revision-missing`. Сверка запускается только при наличии
   намеченных проверок исполнения с фактическими целями и зависимостями их исполнителей (включённые
   `probes-server`, `probes-client`, `queries`, `scenarios`, `smoke` с работой в плане, которые реально
-  выполнят код): COM-пробы (`probes-server` для модулей, исполняемых COM, и `queries`) идут через COM,
-  `YAxUnit` нужен для `probes-client`/`scenarios`/`smoke`, `needsPlainServerProbe` и как фолбэк для серверных
-  модулей и запросов без COM; COM учитывает `executors.server` и доступность `ExternalConnection`, а модули
-  внешнего соединения и suitable-модули с `contexts == ["ExternalConnection"]` исполняет только COM; если
+  выполнят код): COM открывает сеанс (`Connect`) для любого непустого `server` `Com.select` (`suitable`,
+  `needsPlainServerProbe`, `ExternalConnectionModule`) и для запросов через COM, даже если COM-проба модуля
+  не строится (исполняется старт сеанса), — поэтому такие цели требуют сверки; `YAxUnit` нужен для
+  `probes-client`/`scenarios`/`smoke`, `needsPlainServerProbe` с `missing-method`/`create-object` и как фолбэк
+  серверных проб и запросов без COM (`needsPlainServerProbe` сам пробу не гарантирует: `get-form` — только
+  клиентская, `session-start` — проба старта сеанса через `probes-client`, `none` — без пробы); COM учитывает
+  `executors.server` и доступность `ExternalConnection`, а модули внешнего соединения и suitable с
+  `contexts == ["ExternalConnection"]` исполняет только COM; если
   выполнимых целей нет (пустые запросы/формы/сценарии, проверки выключены или нет зависимостей), ни
   `/DumpConfigToFiles`, ни `КонфигурацияИзменена()`, ни COM для выбора проб не вызываются, блокировок нет —
   остаётся штатная диагностика недостающей зависимости (`no-yaxunit`/`no-com` в «не проверено» или сбой

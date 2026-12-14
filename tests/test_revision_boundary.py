@@ -7,8 +7,8 @@ from unittest import mock
 
 from otk_1c import checks, config
 from otk_1c.gate import pipeline, runner
-from otk_1c.probes.executors import com
-from test_collect import BASE_MODULE, write
+from otk_1c.probes.executors import com, result, yaxunit
+from test_collect import BASE_MODULE, CONFIG, FLAGS, write
 from test_contracts import fill
 from test_runner_db_config import MODULE, Platform
 
@@ -27,6 +27,10 @@ EC_FLAGS = ('<CommonModule><Properties><Global>false</Global><ClientManagedAppli
             '<Server>false</Server><ExternalConnection>true</ExternalConnection>'
             '<ClientOrdinaryApplication>false</ClientOrdinaryApplication><ServerCall>false</ServerCall>'
             '<Privileged>false</Privileged></Properties></CommonModule>')
+GLOBAL_FLAGS = FLAGS.replace("<Global>false</Global>", "<Global>true</Global>")
+EC_BRANCH_OLD = ("#Если НЕ ВнешнееСоединение Тогда\n"
+                 "Процедура П() Экспорт\n\tА = 1;\nКонецПроцедуры\n#КонецЕсли\n")
+EC_BRANCH_NEW = EC_BRANCH_OLD.replace("А = 1;", "А = 2;")
 
 
 def module(path, kind, strategy, contexts, **extra):
@@ -128,6 +132,71 @@ class RevisionBoundaryTest(unittest.TestCase):
             res = pipeline.gate_run(repo, cfg, tmp / "run",
                                     pipeline.GateOptions(head_dir=new, base_dir=old), log=lambda *x: None)
         return res, probe.called, platform.calls, changed_calls
+
+    def gate_real(self, *, files_old, files_new, checks_cfg=None, with_yaxunit=True,
+                  server_mode="auto", com_available=True, db_matches_source=True):
+        """gate_run с реальными Com.select/Com.run и Probes.select/run: подменён только запуск платформы
+        (модульный com.run — COM Connect, yaxunit.run — клиент YAxUnit) и установка инструментов; вызовы
+        попадают в platform.calls в одном списке с командами Конфигуратора."""
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        tmp = Path(tmp_dir.name).resolve()
+        repo = tmp / "repo"
+        repo.mkdir()
+        old, new = tmp / "old", tmp / "new"
+        for root, files in ((old, files_old), (new, files_new)):
+            for rel, body in files.items():
+                write(root, rel, body)
+        cfg = config._merge(
+            config.DEFAULTS,
+            {"environment": {"connection": "/Ftest", "comConnector": "V85.COMConnector"},
+             "checks": {n: "off" for n in checks.BY_NAME}},
+        )
+        cfg["checks"].update({"metadata": "auto", **(checks_cfg or {})})
+        if with_yaxunit:
+            cfe = tmp / "YAxUnit.cfe"
+            cfe.write_text("")
+            cfg["environment"]["yaxunit"] = str(cfe)
+        cfg["environment"]["executors"] = {"server": server_mode}
+        dump_root = new if db_matches_source else old
+        dump_files = {rel: (dump_root / rel).read_bytes()
+                      for rel in files_new if rel.endswith(".bsl") and (dump_root / rel).exists()}
+        platform = Platform(files=dump_files)
+
+        def fake_changed(platform, progid):
+            platform.calls.append("db_config_changed")
+            return False
+
+        def fake_com_run(platform, plan, modules, queries, progid="V85.COMConnector"):
+            platform.calls.append("com.run:" + ",".join(m["path"] for m in modules)
+                                  + "|" + ",".join(q["id"] for q in queries))
+            out = [result("com", "probe", m, "ExternalConnection", "ok") for m in modules]
+            out += [{**result("com", "query", {"path": q["module"], "owner": q["id"]}, "Server", "ok"),
+                     "query": q["id"]} for q in queries]
+            return out, "примечание COM"
+
+        def fake_yax_run(platform, items, run_dir, timeout=600):
+            platform.calls.append("yaxunit.run:" + ",".join(
+                f"{ctx}:{spec['kind']}:{spec['name']}" for _, ctx, spec in items))
+            return [result("yaxunit", "query" if spec["kind"] == "query" else "probe", entry, ctx, "ok")
+                    for entry, ctx, spec in items], "примечание YAxUnit"
+
+        with (
+            mock.patch.object(runner, "Platform", return_value=platform),
+            mock.patch.object(runner, "db_config_changed", fake_changed),
+            mock.patch.object(runner, "install_tools", lambda *a, **k: "установлены"),
+            mock.patch.object(com, "available",
+                              return_value=(True, "") if com_available else (False, "COM недоступен (тест)")),
+            mock.patch.object(com, "run", fake_com_run),
+            mock.patch.object(yaxunit, "run", fake_yax_run),
+        ):
+            res = pipeline.gate_run(repo, cfg, tmp / "run",
+                                    pipeline.GateOptions(head_dir=new, base_dir=old), log=lambda *x: None)
+        return res, platform.calls
+
+    @staticmethod
+    def first_call(calls, prefix):
+        return next((i for i, call in enumerate(calls) if str(call).startswith(prefix)), None)
 
     def test_parent_stale_db_still_blocks(self):
         """Устаревший parent не подменяет проверяемую редакцию: новая правка отличается от базы — код 2."""
@@ -342,6 +411,48 @@ class RevisionBoundaryTest(unittest.TestCase):
                     self.assertTrue(any(r.get("outcome") == "skipped" and r.get("context") == "ExternalConnection"
                                         for r in out["results"]), out["results"])
 
+    def test_vendor_needs_plain_start_checks_base_before_com(self):
+        """--vendor --connection: needsPlainServerProbe session-start при доступном COM — цель probes-server
+        (Com.run откроет сеанс), поэтому КонфигурацияИзменена() проверяется и блокирует пробы до сеанса."""
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        tmp = Path(tmp_dir.name).resolve()
+        platform = Platform()
+        plan = {
+            "source": ".", "sourceFormat": "designer-xml", "base": "a", "head": "b",
+            "headDir": str(tmp), "baseSha": None, "headSha": None,
+            "modules": [module("Г", "CommonModule", "session-start", ["Server"], needsPlainServerProbe=True)],
+            "queries": [], "scenarios": [], "smoke": [], "forms": [], "removedModules": [],
+            "metadata": [], "requiredContexts": [],
+            "contextsAvailable": ["Server", "ThinClient", "ExternalConnection"],
+            "vendor": {"changed": 1},
+        }
+        cfg = {"environment": {"connection": "/Fбаза", "comConnector": "V85.COMConnector"},
+               "project": {}, "checks": {n: "off" for n in checks.BY_NAME}}
+        cfg["checks"]["probes-server"] = "auto"
+        gate = checks.Gate(cfg)
+        changed_calls = []
+
+        class Session:
+            pass
+        session = Session()
+        session.platform = platform
+
+        def fake_changed(*args):
+            changed_calls.append(args)
+            return True
+
+        with (
+            mock.patch.object(runner, "db_config_changed", fake_changed),
+            mock.patch.object(com, "available", return_value=(True, "")),
+            mock.patch.object(com, "run", side_effect=AssertionError("COM-сеанс до проверки базы")),
+        ):
+            runner._run(tmp, plan, cfg, tmp / "run", tmp, log=lambda *a: None, session=session, gate=gate)
+        self.assertEqual(len(changed_calls), 1)
+        self.assertFalse(gate.enabled("probes-server"))
+        self.assertEqual([i.get("reasonCode") for i in gate.not_checked], ["base-not-applied"])
+        self.assertNotIn("/DumpConfigToFiles", platform.calls)
+
     def test_main_config_parent_format_ignored(self):
         """Основная конфигурация: формат проверяется по source_root, а не по parent."""
         res, called, _, _ = self.gate_run(parent="newer", db_matches_source=True)
@@ -357,6 +468,144 @@ class RevisionBoundaryTest(unittest.TestCase):
         self.assertTrue(any(f.get("rule") == "metadata-ref" and f.get("severity") == "error"
                             for f in res["findings"]), res["findings"])
         self.assertEqual(res["code"], 1)
+
+    @staticmethod
+    def common_files(flags, old_module, new_module, rel=MODULE, xml="CommonModules/М.xml"):
+        return ({"Configuration.xml": CONFIG, xml: flags, rel: old_module},
+                {"Configuration.xml": CONFIG, xml: flags, rel: new_module})
+
+    def test_needs_plain_start_revision_before_com_session(self):
+        """needsPlainServerProbe session-start: Com.select включает модуль в server, Com.run открывает сеанс
+        (Connect); сверка редакции идёт до сеанса, при расхождении сеанса нет."""
+        old_files, new_files = self.common_files(GLOBAL_FLAGS, EC_BRANCH_OLD, EC_BRANCH_NEW)
+        for mode in ("auto", "on"):
+            with self.subTest(mode=mode):
+                res, calls = self.gate_real(files_old=old_files, files_new=new_files,
+                                            checks_cfg={"probes-server": mode}, with_yaxunit=False,
+                                            com_available=True, db_matches_source=True)
+                self.assertEqual(res["code"], 0, res)
+                dump, com_run = self.first_call(calls, "/DumpConfigToFiles"), self.first_call(calls, "com.run")
+                self.assertIsNotNone(dump, calls)
+                self.assertIsNotNone(com_run, calls)
+                self.assertLess(dump, com_run)
+                self.assertLess(self.first_call(calls, "db_config_changed"), com_run)
+                res, calls = self.gate_real(files_old=old_files, files_new=new_files,
+                                            checks_cfg={"probes-server": mode}, with_yaxunit=False,
+                                            com_available=True, db_matches_source=False)
+                self.assertEqual(res["code"], 2, res)
+                self.assertIsNotNone(self.first_call(calls, "/DumpConfigToFiles"))
+                self.assertIsNone(self.first_call(calls, "com.run"))
+                self.assertEqual([i.get("reasonCode") for i in res["notChecked"] + res["infra"]
+                                  if i.get("reasonCode")], ["revision-missing"])
+
+    def test_com_only_and_queries_revision_before_com_session(self):
+        """COM-only модуль внешнего соединения и queries через COM: сеанс только после сверки."""
+        ec_old = "Процедура К()\n\tА = 1;\nКонецПроцедуры\n"
+        ec_new = ec_old.replace("А = 1;", "А = 2;")
+        old_files = {"Configuration.xml": CONFIG, "CommonModules/М.xml": FLAGS, MODULE: BASE_MODULE,
+                     "Ext/ExternalConnectionModule.bsl": ec_old}
+        new_files = {**old_files, "Ext/ExternalConnectionModule.bsl": ec_new}
+        res, calls = self.gate_real(files_old=old_files, files_new=new_files,
+                                    checks_cfg={"probes-server": "auto"}, with_yaxunit=True,
+                                    server_mode="auto", com_available=True, db_matches_source=True)
+        self.assertEqual(res["code"], 0, res)
+        dump, com_run = self.first_call(calls, "/DumpConfigToFiles"), self.first_call(calls, "com.run")
+        self.assertIsNotNone(dump, calls)
+        self.assertIsNotNone(com_run, calls)
+        self.assertLess(dump, com_run)
+        query_old = BASE_MODULE
+        query_new = BASE_MODULE.replace("А = 1;", 'Т = "ВЫБРАТЬ 1 КАК П";')
+        old_files, new_files = self.common_files(FLAGS, query_old, query_new)
+        for matches in (True, False):
+            with self.subTest(query_matches=matches):
+                res, calls = self.gate_real(files_old=old_files, files_new=new_files,
+                                            checks_cfg={"queries": "auto"}, with_yaxunit=False,
+                                            com_available=True, db_matches_source=matches)
+                if matches:
+                    self.assertEqual(res["code"], 0, res)
+                    dump, com_run = self.first_call(calls, "/DumpConfigToFiles"), self.first_call(calls, "com.run")
+                    self.assertIsNotNone(dump, calls)
+                    self.assertIsNotNone(com_run, calls)
+                    self.assertLess(dump, com_run)
+                    self.assertIn("|q1", calls[com_run])
+                else:
+                    self.assertEqual(res["code"], 2, res)
+                    self.assertIsNotNone(self.first_call(calls, "/DumpConfigToFiles"))
+                    self.assertIsNone(self.first_call(calls, "com.run"))
+                    self.assertEqual([i.get("reasonCode") for i in res["notChecked"] + res["infra"]
+                                      if i.get("reasonCode")], ["revision-missing"])
+
+    def test_needs_plain_without_yaxunit_probe_skips_revision(self):
+        """needsPlainServerProbe без серверной пробы YAxUnit (session-start/none, probes-client off,
+        server=yaxunit): реальные selects не дают проб — нет /DumpConfigToFiles, блокировок и кода 2."""
+        start_files = self.common_files(GLOBAL_FLAGS, EC_BRANCH_OLD, EC_BRANCH_NEW)
+        cmd_rel = "CommonCommands/К/Ext/CommandModule.bsl"
+        cmd_files = ({"Configuration.xml": CONFIG, cmd_rel: EC_BRANCH_OLD},
+                     {"Configuration.xml": CONFIG, cmd_rel: EC_BRANCH_NEW})
+        for name, (old_files, new_files) in (("session-start", start_files), ("none", cmd_files)):
+            for mode in ("auto", "on"):
+                with self.subTest(name=name, mode=mode):
+                    res, calls = self.gate_real(
+                        files_old=old_files, files_new=new_files,
+                        checks_cfg={"probes-server": mode, "probes-client": "off"},
+                        with_yaxunit=True, server_mode="yaxunit", com_available=True,
+                        db_matches_source=False)
+                    self.assertEqual(res["code"], 0, res)
+                    self.assertNotIn("/DumpConfigToFiles", calls)
+                    self.assertIsNone(self.first_call(calls, "com.run"))
+                    self.assertIsNone(self.first_call(calls, "yaxunit.run"))
+                    self.assertEqual([i.get("reasonCode") for i in res["notChecked"] + res["infra"]
+                                      if i.get("reasonCode")], [])
+
+    def test_needs_plain_session_start_targets_probes_client(self):
+        """session-start с включённым probes-client даёт цель probes-client (проба старта сеанса)."""
+        old_files, new_files = self.common_files(GLOBAL_FLAGS, EC_BRANCH_OLD, EC_BRANCH_NEW)
+        res, calls = self.gate_real(files_old=old_files, files_new=new_files,
+                                    checks_cfg={"probes-client": "auto"}, with_yaxunit=True,
+                                    server_mode="yaxunit", com_available=False, db_matches_source=True)
+        self.assertEqual(res["code"], 0, res)
+        dump, yax = self.first_call(calls, "/DumpConfigToFiles"), self.first_call(calls, "yaxunit.run")
+        self.assertIsNotNone(dump, calls)
+        self.assertIsNotNone(yax, calls)
+        self.assertLess(dump, yax)
+        self.assertIn("ThinClient:expr:", calls[yax])
+        res, calls = self.gate_real(files_old=old_files, files_new=new_files,
+                                    checks_cfg={"probes-client": "auto"}, with_yaxunit=True,
+                                    server_mode="yaxunit", com_available=False, db_matches_source=False)
+        self.assertEqual(res["code"], 2, res)
+        self.assertEqual([i.get("check") for i in res["notChecked"] + res["infra"]
+                          if i.get("reasonCode") == "revision-missing"], ["probes-client"])
+        self.assertIsNone(self.first_call(calls, "yaxunit.run"))
+
+    def test_needs_plain_yaxunit_server_probe_checks_revision(self):
+        """needsPlainServerProbe + missing-method/create-object: YAxUnit строит серверную пробу —
+        сверка до запуска YAxUnit; при расхождении проба не запускается."""
+        common = self.common_files(FLAGS, EC_BRANCH_OLD, EC_BRANCH_NEW)
+        object_rel = "Catalogs/Т/Ext/ObjectModule.bsl"
+        object_files = ({"Configuration.xml": CONFIG, object_rel: EC_BRANCH_OLD},
+                        {"Configuration.xml": CONFIG, object_rel: EC_BRANCH_NEW})
+        for strategy, (old_files, new_files) in (("missing-method", common), ("create-object", object_files)):
+            for matches in (True, False):
+                with self.subTest(strategy=strategy, matches=matches):
+                    res, calls = self.gate_real(
+                        files_old=old_files, files_new=new_files,
+                        checks_cfg={"probes-server": "auto", "probes-client": "off"},
+                        with_yaxunit=True, server_mode="yaxunit", com_available=False,
+                        db_matches_source=matches)
+                    if matches:
+                        self.assertEqual(res["code"], 0, res)
+                        dump = self.first_call(calls, "/DumpConfigToFiles")
+                        yax = self.first_call(calls, "yaxunit.run")
+                        self.assertIsNotNone(dump, calls)
+                        self.assertIsNotNone(yax, calls)
+                        self.assertLess(dump, yax)
+                        self.assertIn("Server:", calls[yax])
+                    else:
+                        self.assertEqual(res["code"], 2, res)
+                        self.assertIsNotNone(self.first_call(calls, "/DumpConfigToFiles"))
+                        self.assertIsNone(self.first_call(calls, "yaxunit.run"))
+                        self.assertEqual([i.get("check") for i in res["notChecked"] + res["infra"]
+                                          if i.get("reasonCode") == "revision-missing"], ["probes-server"])
 
 
 class RuntimeTargetsTest(unittest.TestCase):
@@ -422,14 +671,15 @@ class RuntimeTargetsTest(unittest.TestCase):
         smoke = self.base_plan(smoke=[{"path": "Форма/Form.xml", "form": "Форма"}])
         self.assertEqual(runner.runtime_targets(smoke, gate, env={}, have={"ib": True, "yaxunit": False}), [])
 
-    def test_server_capabilities(self):
-        """COM-only модули исполняет только COM, needsPlainServerProbe — YAxUnit, остальные — COM или YAxUnit."""
+    def test_com_only_modules_need_com(self):
+        """COM-only модули (ExternalConnectionModule, suitable с contexts == [\"ExternalConnection\"]) — только COM."""
         gate = checks.Gate({"checks": {}})
-        ec_module = self.base_plan(modules=[
-            module("ВС", "ExternalConnectionModule", "session-start", ["ExternalConnection"])])
-        ec_common = self.base_plan(modules=[
-            module("ТолькоВС", "CommonModule", "missing-method", ["ExternalConnection"])])
-        for plan in (ec_module, ec_common):
+        for plan in (
+            self.base_plan(modules=[module("ВС", "ExternalConnectionModule", "session-start",
+                                           ["ExternalConnection"])]),
+            self.base_plan(modules=[module("ТолькоВС", "CommonModule", "missing-method",
+                                           ["ExternalConnection"])]),
+        ):
             self.assertEqual(runner.runtime_targets(
                 plan, gate, env={}, have={"ib": True, "yaxunit": True}, com_check=lambda: False), [])
             self.assertEqual(runner.runtime_targets(
@@ -438,13 +688,87 @@ class RuntimeTargetsTest(unittest.TestCase):
             self.assertEqual(runner.runtime_targets(
                 plan, gate, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True},
                 com_check=lambda: True), [])
-        plain = self.base_plan(modules=[
-            module("Плоский", "CommonModule", "none", ["Server"], needsPlainServerProbe=True)])
+
+    def test_needs_plain_start_uses_com_session(self):
+        """needsPlainServerProbe session-start/none: COM открывает сеанс по непустому server Com.select даже
+        без COM-пробы; YAxUnit для этих стратегий серверную пробу не строит."""
+        gate = checks.Gate({"checks": {}})
+        off = checks.Gate({"checks": {"probes-client": "off"}})
+        for strategy in ("session-start", "none"):
+            with self.subTest(strategy=strategy):
+                plan = self.base_plan(modules=[
+                    module("Глоб", "CommonModule", strategy, ["Server"], needsPlainServerProbe=True)])
+                # probes-client off: session-start не даёт пробы старта сеанса, интересует только сервер
+                calls = []
+                self.assertEqual(runner.runtime_targets(
+                    plan, off, env={}, have={"ib": True, "yaxunit": False},
+                    com_check=lambda _c=calls: _c.append(1) or True), ["probes-server"])
+                self.assertEqual(calls, [1])
+                self.assertEqual(runner.runtime_targets(
+                    plan, off, env={}, have={"ib": True, "yaxunit": False}, com_check=lambda: False), [])
+                no_com = []
+                self.assertEqual(runner.runtime_targets(
+                    plan, off, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True},
+                    com_check=lambda _c=no_com: _c.append(1) or True), [])
+                self.assertEqual(no_com, [])
+                self.assertEqual(runner.runtime_targets(
+                    plan, off, env={}, have={"ib": True, "yaxunit": True}, com_check=lambda: False), [])
+                self.assertEqual(runner.runtime_targets(
+                    plan, off, env={}, have={"ib": True, "yaxunit": True}, com_check=lambda: True),
+                    ["probes-server"])
+        start = self.base_plan(modules=[
+            module("Сеанс", "CommonModule", "session-start", ["Server"], needsPlainServerProbe=True)])
         self.assertEqual(runner.runtime_targets(
-            plain, gate, env={}, have={"ib": True, "yaxunit": False}, com_check=lambda: True), [])
+            start, gate, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True},
+            com_check=lambda: (_ for _ in ()).throw(AssertionError("COM не нужен"))), ["probes-client"])
         self.assertEqual(runner.runtime_targets(
-            plain, gate, env={}, have={"ib": True, "yaxunit": True}, com_check=lambda: True),
+            start, off, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True}), [])
+
+    def test_needs_plain_yaxunit_builds_server_probe(self):
+        """needsPlainServerProbe + missing-method/create-object: YAxUnit строит серверную пробу; get-form —
+        только клиентскую (probes-client), серверной пробы нет."""
+        gate = checks.Gate({"checks": {}})
+        for strategy in ("missing-method", "create-object"):
+            with self.subTest(strategy=strategy):
+                plan = self.base_plan(modules=[
+                    module("М", "CommonModule", strategy, ["Server"], needsPlainServerProbe=True)])
+                self.assertEqual(runner.runtime_targets(
+                    plan, gate, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True},
+                    com_check=lambda: (_ for _ in ()).throw(AssertionError("COM не нужен"))),
+                    ["probes-server"])
+                self.assertEqual(runner.runtime_targets(
+                    plan, gate, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": False},
+                    com_check=lambda: True), [])
+                self.assertEqual(runner.runtime_targets(
+                    plan, gate, env={}, have={"ib": True, "yaxunit": False},
+                    com_check=lambda: True), ["probes-server"])
+        form = self.base_plan(modules=[
+            module("Форма", "FormModule", "get-form", ["ThinClient", "Server"], needsPlainServerProbe=True)])
+        self.assertEqual(runner.runtime_targets(
+            form, gate, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True}),
+            ["probes-client"])
+        off = checks.Gate({"checks": {"probes-client": "off"}})
+        self.assertEqual(runner.runtime_targets(
+            form, off, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True}), [])
+        self.assertEqual(runner.runtime_targets(
+            form, off, env={}, have={"ib": True, "yaxunit": False}, com_check=lambda: True),
             ["probes-server"])
+
+    def test_queries_via_com(self):
+        """queries через COM тоже требуют сверки (Connect); через YAxUnit — при недоступном COM."""
+        gate = checks.Gate({"checks": {}})
+        plan = self.base_plan(queries=[{"id": "q1", "module": "М/Module.bsl", "line": 1,
+                                        "text": "ВЫБРАТЬ 1", "complete": True}])
+        calls = []
+        self.assertEqual(runner.runtime_targets(
+            plan, gate, env={}, have={"ib": True, "yaxunit": False},
+            com_check=lambda: calls.append(1) or True), ["queries"])
+        self.assertEqual(calls, [1])
+        self.assertEqual(runner.runtime_targets(
+            plan, gate, env={}, have={"ib": True, "yaxunit": False}, com_check=lambda: False), [])
+        self.assertEqual(runner.runtime_targets(
+            plan, gate, env={"executors": {"server": "yaxunit"}}, have={"ib": True, "yaxunit": True},
+            com_check=lambda: (_ for _ in ()).throw(AssertionError("COM не нужен"))), ["queries"])
 
 
 if __name__ == "__main__":

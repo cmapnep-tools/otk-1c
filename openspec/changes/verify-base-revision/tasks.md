@@ -27,3 +27,14 @@
 - [x] 2.7 Выполнимость `probes-server` по возможностям исполнителей (COM-only модули не исполняет YAxUnit),
   тест COM-only цели без COM / при `server = "yaxunit"`; режимы `gate --designer` основной конфигурации не
   зависят от `parent`; документация EN/RU и CHANGELOG.
+
+## 3. Ревью 362fa58: COM-сеанс и пустой список проб YAxUnit
+
+- [x] 3.1 `runtime_targets`: COM-сеанс (`Connect`) при любом непустом `server` `Com.select` и для `queries` через
+  COM требует сверки; YAxUnit `probes-server` — только по фактическому элементу `build_items`
+  (`missing-method`/`create-object`), `needsPlainServerProbe` сам пробу не гарантирует; `session-start` даёт
+  `probes-client`; учтены `ib`, `ExternalConnection`, `executors.server`, `--vendor --connection`.
+- [x] 3.2 Тесты через `_run`/`gate_run` с реальными `select` и подменой только запуска платформы: порядок
+  `/DumpConfigToFiles` раньше COM-сеанса, отсутствие выгрузки/блока при пустом списке проб YAxUnit, цель
+  `probes-client` для `session-start`, COM-only и `queries` через COM, `--vendor --connection`.
+- [x] 3.3 Документация, CHANGELOG и OpenSpec: фактическая модель исполнения.
