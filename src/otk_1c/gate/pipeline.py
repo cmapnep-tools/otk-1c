@@ -566,8 +566,25 @@ def detect_plan_extension(repo: Path, cfg: dict, plan: dict) -> None:
     if project.get("extension"):
         return
     read_head = revision.read_head(repo, plan)
-    lay = layout.detect_read(read_head)
-    props = lay.properties(read_head(lay.config_file)) if lay else None
+    # Повторный read того же пути отдаёт уже полученный текст только для неизменяемого адреса коммита: полный SHA
+    # (40 hex) и план без headDir. Тогда repo, ref и путь внутри вызова не меняются, а gitdiff.show запускает git
+    # с --no-replace-objects, поэтому replace refs на прочитанное не влияют. Подвижный ref (HEAD, короткий sha) или
+    # каталог вместо коммита не кешируются: файл может смениться между чтениями.
+    head_sha = plan.get("headSha")
+    immutable = (bool(re.fullmatch(r"[0-9a-fA-F]{40}", head_sha or ""))
+                 and not plan.get("headDir"))
+    cache: dict[str, str | None] = {}
+
+    def read_once(rel: str) -> str | None:
+        if immutable and rel in cache:
+            return cache[rel]
+        text = read_head(rel)
+        if immutable:
+            cache[rel] = text
+        return text
+
+    lay = layout.detect_read(read_once)
+    props = lay.properties(read_once(lay.config_file)) if lay else None
     if props and props.extension and props.name:
         project.update(extension=props.name, extensionDetected=True)
 
