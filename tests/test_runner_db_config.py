@@ -8,7 +8,7 @@ from unittest import mock
 from _fs import rmtree_force
 from otk_1c import checks
 from otk_1c.errors import InfraError
-from otk_1c.gate import runner
+from otk_1c.gate import report, runner
 from otk_1c.probes.platform import ConfigOps
 from otk_1c.probes.revision import RevisionState
 
@@ -46,9 +46,10 @@ class Ctx:
         self.platform, self.env, self.timings = platform, {}, {}
         self.gate = checks.Gate({"checks": {}})
         self.repo, self.config_root, self.run_dir = tmp, tmp, tmp / "run"
-        self.plan = {"source": ".", "sourceFormat": "designer-xml", "headDir": str(tmp),
-                     "modules": [{"path": MODULE, "status": "M", "reason": "changed"}],
-                     "removedModules": [], "metadata": []}
+        self.plan = {"base": "a", "head": "b", "source": ".", "sourceFormat": "designer-xml",
+                     "headDir": str(tmp), "modules": [{"path": MODULE, "status": "M", "reason": "changed"}],
+                     "queries": [], "scenarios": [], "smoke": [], "removedModules": [], "metadata": [],
+                     "contextsAvailable": ["Server"], "requiredContexts": []}
 
 
 class DbConfigTest(unittest.TestCase):
@@ -102,15 +103,75 @@ class DbConfigTest(unittest.TestCase):
                     self.assertEqual({n["check"] for n in ctx.gate.not_checked}, set(runner.RUNTIME))
                     self.assertFalse(any(ctx.gate.enabled(n) for n in runner.RUNTIME))
                     reasons = [n["reason"] for n in ctx.gate.not_checked]
-                    if matches != "present":
+                    if matches == "mismatch":
                         self.assertTrue(all("база не содержит редакцию проекта" in r for r in reasons))
+                        self.assertTrue(all("сравнены только изменённые файлы плана" in r for r in reasons))
+                    elif matches == "unknown":
+                        self.assertTrue(all("редакция проекта не подтверждена" in r for r in reasons))
+                        self.assertTrue(all("сравниваются только изменённые файлы плана" in r for r in reasons))
+                    if matches != "present":
                         self.assertEqual({n.get("reasonCode") for n in ctx.gate.not_checked}, {"revision-missing"})
                     elif applied is True:
                         self.assertTrue(all("КонфигурацияИзменена" in r for r in reasons))
                         self.assertIn("не обновлена", note)
+                        self.assertEqual({n.get("reasonCode") for n in ctx.gate.not_checked}, {"base-not-applied"})
                     else:
                         self.assertTrue(all("применение конфигурации к БД не проверить (COM)" in r for r in reasons))
                         self.assertIn("COM", note)
+                        self.assertEqual({n.get("reasonCode") for n in ctx.gate.not_checked}, {"base-check-failed"})
+
+    def test_session_dump_before_com_check(self):
+        events = []
+        ctx = Ctx(Platform())
+
+        def fake_revision(*args):
+            events.append("revision")
+            return RevisionState("present", compared=[MODULE])
+
+        def fake_changed(platform, progid):
+            events.append("com")
+            return False
+
+        with mock.patch("otk_1c.gate.runner.revision.revision_state", fake_revision), \
+                mock.patch("otk_1c.gate.runner.db_config_changed", fake_changed):
+            note = runner._apply_db_config(ctx, session=object())
+        self.assertIsNone(note)
+        self.assertEqual(events, ["revision", "com"])
+
+    def test_vendor_skips_revision_check(self):
+        """--vendor: head — выгрузка самой ИБ, статус A — отличие от поставщика; сверка редакции не выполняется."""
+        ctx = Ctx(Platform())
+        ctx.plan["vendor"] = {"changed": 1}
+        ctx.plan["modules"] = [{"path": MODULE, "status": "A", "reason": "changed"}]
+        ctx.plan["metadata"] = [{"path": "Catalogs/Новый.xml", "status": "A"}]
+        with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
+                mock.patch("otk_1c.gate.runner.revision.revision_state",
+                           side_effect=AssertionError("revision_state не должен вызываться для --vendor")):
+            note = runner._apply_db_config(ctx, session=object())
+        self.assertIsNone(note)
+        self.assertEqual(ctx.gate.not_checked, [])
+        self.assertTrue(all(ctx.gate.enabled(n) for n in runner.RUNTIME))
+        self.assertEqual(ctx.platform.calls, ["unlock"])
+
+    def test_report_base_block_is_code_2_and_applied_is_0(self):
+        """Статика чистая: блок проб рабочей базы даёт код 2 и вердикт про пробы; present + applied — код 0."""
+        static = {"checked": [MODULE], "findings": []}
+        for applied, matches, marker in ((False, "mismatch", "не содержит"),
+                                         (False, "unknown", "не подтверждена"),
+                                         (True, "present", "КонфигурацияИзменена"),
+                                         (None, "present", "COM")):
+            with self.subTest(applied=applied, matches=matches):
+                ctx, note = self.apply(applied, session=object(), matches=matches)
+                run = {"results": [], "notes": [note], **ctx.gate.take()}
+                summary = report.build(ctx.plan, static, run, {})
+                self.assertEqual(summary["code"], 2)
+                self.assertIn("пробы исполнения не выполнялись", summary["verdict"])
+                self.assertIn("баз", summary["verdict"])
+                self.assertTrue(any(marker in item["reason"] for item in summary["notChecked"]))
+        ctx, _ = self.apply(False, session=object(), matches="present")
+        run = {"results": [], "notes": [], **ctx.gate.take()}
+        summary = report.build(ctx.plan, static, run, {})
+        self.assertEqual((summary["code"], summary["verdict"]), (0, "можно отправлять"))
 
     def test_session_unknown_applied_blocks(self):
         """Сбой проверки применения (COM None) теперь тоже блокирует пробы исполнения."""

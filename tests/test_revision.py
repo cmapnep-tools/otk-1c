@@ -113,6 +113,45 @@ class RevisionTest(unittest.TestCase):
         self.assertEqual(state.status, "unknown")
         self.assertIn("нет в выгрузке базы", state.describe())
 
+    def test_dump_read_error_is_unknown(self):
+        put(self.src / MODULE, "код\n")
+        real = Path.read_bytes
+
+        def flaky(path):
+            if "dump" in path.parts and path.name == "Module.bsl":
+                raise OSError("Диск недоступен")
+            return real(path)
+
+        with mock.patch.object(Path, "read_bytes", flaky):
+            state, _ = self.check(make_plan([(MODULE, "M")]), {MODULE: "код\n"})
+        self.assertEqual(state.status, "unknown")
+        self.assertEqual(state.mismatched, [])
+        self.assertIn("файл выгрузки базы не прочитан", state.describe())
+
+    def test_service_file_ignored_with_module(self):
+        put(self.src / MODULE, "код\n")
+        plan = make_plan([(MODULE, "M")], metadata=[("ConfigDumpInfo.xml", "M")])
+        state, platform = self.check(plan, {MODULE: "код\n"})
+        self.assertEqual(state.status, "present")
+        self.assertEqual(state.compared, [MODULE])
+        self.assertEqual(state.unchecked, [])
+        self.assertEqual(platform.calls, ["/DumpConfigToFiles"])
+
+    def test_only_service_file_is_present(self):
+        state, platform = self.check(make_plan(metadata=[("ConfigDumpInfo.xml", "M")]))
+        self.assertEqual(state.status, "present")
+        self.assertIn("служебные", state.detail)
+        self.assertEqual(platform.calls, [])
+
+    def test_full_tree_new_files_is_unknown(self):
+        """Полный прогон --all/--dir без базы: все файлы новые — сверка неизвестна (ограничение)."""
+        put(self.src / MODULE, "код\n")
+        plan = make_plan([(MODULE, "A")], metadata=[("ConfigDumpInfo.xml", "A")])
+        state, platform = self.check(plan, {MODULE: "код\n"})
+        self.assertEqual(state.status, "unknown")
+        self.assertTrue(state.unchecked)
+        self.assertEqual(platform.calls, [])
+
     def test_designer_form_xml_compared(self):
         put(self.src / FORM_XML, "<Form/>\n")
         plan = make_plan(metadata=[(FORM_XML, "M")])
