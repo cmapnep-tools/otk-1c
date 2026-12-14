@@ -185,6 +185,11 @@ def _apply_db_config(ctx, session):
     # --vendor: head — выгрузка самой ИБ (статусы A/D — отличие от поставщика, не от базы): только КонфигурацияИзменена
     state = None if ctx.plan.get("vendor") else revision.revision_state(
         platform, ctx.config_root, ctx.plan, ctx.repo, ctx.run_dir)
+    if state is not None and state.seconds:
+        note = f"сверка редакции: частичная выгрузка из рабочей базы {round(state.seconds, 1)} c"
+        ctx.timings["revisionDump"] = round(state.seconds, 1)
+        ctx.notes.append(note)
+        ctx.log(note)
     # проверка «применено к БД» — после выгрузки (остаточная гонка: сторонний Конфигуратор/EDT может менять базу)
     changed = db_config_changed(platform, progid)
     if changed is False and (state is None or state.status == "present"):

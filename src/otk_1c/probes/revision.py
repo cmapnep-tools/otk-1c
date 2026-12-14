@@ -27,6 +27,7 @@ class RevisionState:
     mismatched: list[str] = field(default_factory=list)
     unchecked: list[dict[str, str]] = field(default_factory=list)
     detail: str = ""
+    seconds: float = 0.0
 
     def describe(self) -> str:
         """Краткое описание для причины «не проверено» и журнала."""
@@ -157,14 +158,13 @@ def revision_state(platform, source_root, plan: dict, repo, run_dir) -> Revision
         return RevisionState("present", detail=detail)
     names = sorted({target["name"] for target in targets})
     target_dir = run_dir / "revision"
-    try:
-        edt.from_ib(platform, source_root, target_dir / "dump", names, (), label="revision-dump")
-    except Exception as exc:  # noqa: BLE001 - выгрузка не удалась, тайм-аут: редакция не подтверждена
-        return RevisionState("unknown", unchecked=unchecked, detail=f"выгрузка из рабочей базы не удалась: {exc}")
+    # InfraError (база занята, сбой или тайм-аут выгрузки) не превращается в revision-missing: настоящая причина
+    # должна дойти до сбоя инфраструктуры прогона
+    sec = edt.from_ib(platform, source_root, target_dir / "dump", names, (), label="revision-dump")
     dump = target_dir / "dump"
     files = [p for p in dump.rglob("*") if p.is_file()] if dump.is_dir() else []
     if not files:
-        return RevisionState("unknown", unchecked=unchecked, detail="выгрузка из рабочей базы пуста")
+        return RevisionState("unknown", unchecked=unchecked, detail="выгрузка из рабочей базы пуста", seconds=sec)
     compared: list[str] = []
     mismatched: list[str] = []
     for target in targets:
@@ -196,4 +196,4 @@ def revision_state(platform, source_root, plan: dict, repo, run_dir) -> Revision
         status = "unknown"
     else:
         status = "present"
-    return RevisionState(status, compared=compared, mismatched=mismatched, unchecked=unchecked)
+    return RevisionState(status, compared=compared, mismatched=mismatched, unchecked=unchecked, seconds=sec)

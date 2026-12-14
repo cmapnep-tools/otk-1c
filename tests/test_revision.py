@@ -86,6 +86,7 @@ class RevisionTest(unittest.TestCase):
         self.assertEqual(state.status, "present")
         self.assertEqual(state.compared, [MODULE])
         self.assertEqual((state.mismatched, state.unchecked), ([], []))
+        self.assertEqual(state.seconds, 0.5)
         self.assertEqual(platform.calls, ["/DumpConfigToFiles"])
         self.assertEqual(platform.lists, [["CommonModule.М"]])
 
@@ -97,15 +98,20 @@ class RevisionTest(unittest.TestCase):
         self.assertEqual(state.mismatched, [MODULE])
         self.assertIn("отличается от базы", state.describe())
 
-    def test_dump_failures_are_unknown(self):
+    def test_empty_dump_is_unknown(self):
         put(self.src / MODULE, "код\n")
-        for kwargs, expected in (({"rc": 1}, "не удалась"), ({"empty": True}, "пуста"),
-                                 ({"error": InfraError("Конфигуратор не завершился", code="timeout")}, "не удалась")):
+        state, platform = self.check(make_plan([(MODULE, "M")]), {MODULE: "код\n"}, empty=True)
+        self.assertEqual(state.status, "unknown")
+        self.assertIn("пуста", state.detail)
+        self.assertEqual(platform.calls, ["/DumpConfigToFiles"])
+
+    def test_dump_infra_error_propagates(self):
+        """Сбой выгрузки — инфраструктура с настоящей причиной, а не revision-missing."""
+        put(self.src / MODULE, "код\n")
+        for kwargs in ({"rc": 1}, {"error": InfraError("Конфигуратор не завершился", code="timeout")}):
             with self.subTest(**kwargs):
-                state, platform = self.check(make_plan([(MODULE, "M")]), {MODULE: "код\n"}, **kwargs)
-                self.assertEqual(state.status, "unknown")
-                self.assertIn(expected, state.detail)
-                self.assertEqual(platform.calls, ["/DumpConfigToFiles"])
+                with self.assertRaises(InfraError):
+                    self.check(make_plan([(MODULE, "M")]), {MODULE: "код\n"}, **kwargs)
 
     def test_missing_dump_file_is_unknown(self):
         put(self.src / MODULE, "код\n")

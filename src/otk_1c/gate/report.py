@@ -426,11 +426,11 @@ def verdict(plan, findings, static, run, infra_errors, designer=None, missing=()
                                              "removedModules", "metadata"))
     if infra_errors:
         return 2, "сбой инфраструктуры"
+    if any(f["severity"] == "error" for f in findings):
+        return 1, "есть ошибки — не отправлять"
     if blocked:
         code = blocked[0].get("reasonCode")
         return 2, BLOCKING_VERDICTS.get(code, "пробы исполнения не выполнялись: база не готова")
-    if any(f["severity"] == "error" for f in findings):
-        return 1, "есть ошибки — не отправлять"
     if has_input and checked_count(static, run, designer) == 0:
         text = "ничего не проверено"
         if missing:

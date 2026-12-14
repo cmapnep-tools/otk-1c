@@ -45,6 +45,7 @@ class Ctx:
         tmp = tmp or Path(".")
         self.platform, self.env, self.timings = platform, {}, {}
         self.gate = checks.Gate({"checks": {}})
+        self.notes, self.log = [], lambda *args: None
         self.repo, self.config_root, self.run_dir = tmp, tmp, tmp / "run"
         self.plan = {"base": "a", "head": "b", "source": ".", "sourceFormat": "designer-xml",
                      "headDir": str(tmp), "modules": [{"path": MODULE, "status": "M", "reason": "changed"}],
@@ -172,6 +173,50 @@ class DbConfigTest(unittest.TestCase):
         run = {"results": [], "notes": [], **ctx.gate.take()}
         summary = report.build(ctx.plan, static, run, {})
         self.assertEqual((summary["code"], summary["verdict"]), (0, "можно отправлять"))
+
+    def test_static_error_beats_base_block(self):
+        """Ошибка статики важнее блока проб: итог 1, находка видна; блок не затирает её кодом 2."""
+        ctx, note = self.apply(False, session=object(), matches="mismatch")
+        static = {"checked": [MODULE], "findings": [
+            {"check": "metadata-ref", "severity": "error", "module": MODULE, "line": 1, "message": "Ошибка"}]}
+        run = {"results": [], "notes": [note], **ctx.gate.take()}
+        summary = report.build(ctx.plan, static, run, {})
+        self.assertEqual((summary["code"], summary["verdict"]), (1, "есть ошибки — не отправлять"))
+        self.assertTrue(any(f["severity"] == "error" for f in summary["findings"]))
+
+    def test_revision_infra_error_is_not_revision_missing(self):
+        """Сбой выгрузки (база занята, тайм-аут) — наружу, а не «не проверено» с revision-missing."""
+        ctx = Ctx(Platform())
+        with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
+                mock.patch("otk_1c.gate.runner.revision.revision_state",
+                           side_effect=InfraError("база занята", code="ib-busy")):
+            with self.assertRaises(InfraError) as raised:
+                runner._apply_db_config(ctx, session=object())
+        self.assertEqual(raised.exception.code, "ib-busy")
+        self.assertEqual(ctx.gate.not_checked, [])
+
+    def test_revision_dump_time_noted(self):
+        ctx = Ctx(Platform())
+        with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
+                mock.patch("otk_1c.gate.runner.revision.revision_state",
+                           lambda *args: RevisionState("present", compared=[MODULE], seconds=2.5)):
+            note = runner._apply_db_config(ctx, session=object())
+        self.assertIsNone(note)
+        self.assertEqual(ctx.timings["revisionDump"], 2.5)
+        self.assertIn("2.5 c", ctx.notes[-1])
+
+    def test_on_mode_block_is_code_2_with_reason(self):
+        """checks.probes-server = "on": блок проб — сбой инфраструктуры (код 2) с reasonCode."""
+        ctx = Ctx(Platform())
+        ctx.gate = checks.Gate({"checks": {"probes-server": "on"}})
+        with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
+                mock.patch("otk_1c.gate.runner.revision.revision_state",
+                           lambda *args: RevisionState("mismatch", mismatched=[MODULE])):
+            runner._apply_db_config(ctx, session=object())
+        run = {"results": [], "notes": [], **ctx.gate.take()}
+        summary = report.build(ctx.plan, {"checked": [MODULE], "findings": []}, run, {})
+        self.assertEqual(summary["code"], 2)
+        self.assertEqual([i["reasonCode"] for i in summary["infra"]], ["revision-missing"])
 
     def test_session_unknown_applied_blocks(self):
         """Сбой проверки применения (COM None) теперь тоже блокирует пробы исполнения."""
