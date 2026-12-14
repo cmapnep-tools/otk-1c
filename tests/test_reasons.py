@@ -41,6 +41,7 @@ MESSAGES = {
     "no-plan": ["нет плана D:/otk/otk.json: сначала otk collect или gate"],
     "edt-failed": ["экспорт EDT D:/edt/Проект: rc=1 ошибка"],
     "query-incomplete": ["текст собран с переменными частями"],
+    "revision-missing": ["база не содержит редакцию проекта: отличается от базы: CommonModules/М/Ext/Module.bsl"],
     "format-unsupported": ["загрузка otk_check: Неизвестная версия формата 2.20 загружаемого файла "
                            "D:/run/extcheck-after/Configuration.xml",
                            "формат выгрузки 2.20 новее платформы 8.3.23.2157 (до 2.16): выгрузку этой платформой "

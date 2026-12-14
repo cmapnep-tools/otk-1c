@@ -10,7 +10,7 @@ from pathlib import Path
 from .. import checks, model
 from ..errors import InfraError
 from ..lang import platform_texts
-from ..probes import build, executors, ext_evidence, ib_tools, userbase
+from ..probes import build, executors, ext_evidence, ib_tools, revision, userbase
 from ..probes.executors import owner_of
 from ..probes.platform import Platform, com_progid
 from ..sources import gitdiff, layout
@@ -165,19 +165,35 @@ def db_config_changed(platform, progid):
 
 def _apply_db_config(ctx, session):
     """Без загрузки ОТК (--vendor, рабочая база без loadProject) основную конфигурацию мог изменить разработчик, не
-    обновив БД. Копия ИБ — /UpdateDBCfg (и когда проверить не удалось); рабочая база не меняется — пробы
-    исполнения «не проверено». Возвращает примечание или None."""
+    обновив БД. Копия ИБ — /UpdateDBCfg (и когда проверить не удалось); рабочая база не меняется — перед пробами
+    исполнения сверяется, что база содержит редакцию проекта (revision_state) и что основная конфигурация к ней
+    применена (КонфигурацияИзменена), иначе пробы исполнения «не проверено». Возвращает примечание или None."""
     platform = ctx.platform
     platform.unlock()
     changed = db_config_changed(platform, ctx.env.get("comConnector") or com_progid(platform.bin))
-    if changed is False:
-        return None
     if session:
-        if changed:
-            for name in RUNTIME:
-                ctx.gate.block(name, "основная конфигурация рабочей базы не применена к БД (КонфигурацияИзменена): "
-                                     "пробы исполнили бы прежний код — обновите конфигурацию базы данных")
-            return "конфигурация БД рабочей базы не обновлена: пробы исполнения не выполнялись"
+        state = revision.revision_state(platform, ctx.config_root, ctx.plan, ctx.repo, ctx.run_dir)
+        if changed is False and state.status == "present":
+            return None
+        if state.status != "present":
+            reason = f"база не содержит редакцию проекта: {state.describe()}"
+            code = "revision-missing"
+            note = "рабочая база не содержит редакцию проекта: пробы исполнения не выполнялись"
+        elif changed is True:
+            reason = ("основная конфигурация рабочей базы не применена к БД (КонфигурацияИзменена): "
+                      "пробы исполнили бы прежний код — обновите конфигурацию базы данных")
+            code = None
+            note = "конфигурация БД рабочей базы не обновлена: пробы исполнения не выполнялись"
+        else:
+            reason = ("применение конфигурации к БД не проверить (COM): пробы исполнили бы "
+                      "неизвестный код — проверьте обновление базы или задайте loadProject = true")
+            code = None
+            note = ("применение конфигурации рабочей базы к БД не проверено (COM): "
+                    "пробы исполнения не выполнялись")
+        for name in RUNTIME:
+            ctx.gate.block(name, reason, code)
+        return note
+    if changed is False:
         return None
     rc, sec, out = platform.update_db()
     if rc:

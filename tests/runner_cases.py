@@ -15,6 +15,7 @@ from otk_1c import checks
 from otk_1c.gate import runner
 from otk_1c.probes import build
 from otk_1c.probes.executors import com, extended_check, result, yaxunit
+from otk_1c.probes.revision import RevisionState
 from otk_1c.sources import layout
 
 GOLDEN = Path(__file__).with_name("runner_golden.json")
@@ -261,6 +262,8 @@ def play(name):
 
         patch("otk_1c.gate.runner.Platform", lambda env, run_dir: FakePlatform(calls))
         patch("otk_1c.gate.runner.db_config_changed", fake_db_changed)
+        patch("otk_1c.gate.runner.revision.revision_state",
+              lambda platform, source_root, plan, repo, run_dir: RevisionState("present"))
         patch("otk_1c.probes.build.build", fake_build)
         patch("otk_1c.probes.build.build_dirs", fake_build_dirs)
         patch("otk_1c.probes.executors.com.available", fake_available)
