@@ -11,7 +11,7 @@ from .. import checks, model
 from ..errors import InfraError
 from ..lang import platform_texts
 from ..probes import build, executors, ext_evidence, ib_tools, revision, userbase
-from ..probes.executors import owner_of
+from ..probes.executors import com, owner_of, yaxunit
 from ..probes.platform import Platform, com_progid
 from ..sources import gitdiff, layout
 from . import report
@@ -149,6 +149,30 @@ def _build(repo, plan, cfg, run_dir, tree_root, platform, session):
 RUNTIME = ("probes-server", "probes-client", "queries", "scenarios", "smoke")   # исполняют конфигурацию БД
 
 
+def runtime_targets(plan, gate):
+    """Проверки RUNTIME, у которых есть фактические цели в плане и которые включены: они будут исполнять код
+    базы. Без запуска исполнителей и установки расширений — те же условия, что у select исполнителей."""
+    available = list(plan.get("contextsAvailable") or ())
+    modules = list(plan.get("modules") or ())
+    ec_off = "ExternalConnection" not in available
+    accessible = ([m for m in modules if m.get("contexts") != ["ExternalConnection"]]
+                  if ec_off else modules)
+    server = any(com.suitable(m) or m.get("needsPlainServerProbe")
+                 or m.get("kind") == "ExternalConnectionModule" for m in accessible)
+    queries = any(q.get("complete") for q in plan.get("queries") or ())
+    session_start = any((m.get("probe") or {}).get("strategy") == "session-start"
+                        and m.get("kind") != "ExternalConnectionModule" for m in modules)
+    client = bool(yaxunit.build_items(modules, [], set(), available) or session_start)
+    present = {
+        "probes-server": server,
+        "probes-client": client,
+        "queries": queries,
+        "scenarios": bool(plan.get("scenarios")),
+        "smoke": bool(plan.get("smoke")) and "ThinClient" in available,
+    }
+    return [name for name in RUNTIME if present[name] and gate.mode[name] != "off"]
+
+
 def db_config_changed(platform, progid):
     """КонфигурацияИзменена() через COM: основная конфигурация ИБ не применена к БД, и пробы исполнения проверили
     бы прежний код из БД. None — проверить не удалось (нет COM, вход, сбой подключения)."""
@@ -163,12 +187,12 @@ def db_config_changed(platform, progid):
         return None
 
 
-def _apply_db_config(ctx, session):
+def _apply_db_config(ctx, session, runtime=RUNTIME):
     """Без загрузки ОТК (--vendor, рабочая база без loadProject) основную конфигурацию мог изменить разработчик, не
     обновив БД. Копия ИБ — /UpdateDBCfg (и когда проверить не удалось); рабочая база не меняется — перед пробами
-    исполнения сверяется изменённый набор редакции проекта (revision_state, кроме --vendor) и что основная
-    конфигурация к ней применена (КонфигурацияИзменена), иначе пробы исполнения «не проверено». Возвращает
-    примечание или None."""
+    исполнения сверяется изменённый набор редакции проекта (revision_state по source_root, кроме --vendor) и что
+    основная конфигурация к ней применена (КонфигурацияИзменена), иначе намеченные проверки исполнения (runtime)
+    «не проверено». Возвращает примечание или None."""
     platform = ctx.platform
     platform.unlock()
     progid = ctx.env.get("comConnector") or com_progid(platform.bin)
@@ -184,7 +208,7 @@ def _apply_db_config(ctx, session):
         return f"конфигурация БД копии обновлена ({round(sec, 1)} c): {why}"
     # --vendor: head — выгрузка самой ИБ (статусы A/D — отличие от поставщика, не от базы): только КонфигурацияИзменена
     state = None if ctx.plan.get("vendor") else revision.revision_state(
-        platform, ctx.config_root, ctx.plan, ctx.repo, ctx.run_dir)
+        platform, ctx.source_root, ctx.plan, ctx.repo, ctx.run_dir)
     if state is not None and state.seconds:
         note = f"сверка редакции: частичная выгрузка из рабочей базы {round(state.seconds, 1)} c"
         ctx.timings["revisionDump"] = round(state.seconds, 1)
@@ -215,7 +239,7 @@ def _apply_db_config(ctx, session):
         code = "base-check-failed"
         note = ("применение конфигурации рабочей базы к БД не проверено (COM): "
                 "пробы исполнения не выполнялись")
-    for name in RUNTIME:
+    for name in runtime:
         ctx.gate.block(name, reason, code)
     return note
 
@@ -227,7 +251,9 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
     run_dir = Path(run_dir)
     platform = session.platform if session else Platform(env, run_dir)
     parent = cfg["project"].get("parent")
-    config_root = (Path(repo) / parent).resolve() if parent else Path(tree_root) / plan["source"]
+    source_root = Path(tree_root) / plan["source"]
+    parent_root = (Path(repo) / parent).resolve() if parent else None
+    config_root = parent_root or source_root
     # выгрузка новее платформы не загрузится («Неизвестная версия формата»): сказать это до сборки копии ИБ
     ib_tools.require_format(config_root, getattr(platform, "bin", None))
 
@@ -259,10 +285,12 @@ def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None
             log(f"сборка: {b[key]}")
     log(f"сборка: {b['action']} ({ctx.timings['build']} c" + edt_note)
     if plan.get("vendor") or (session and not cfg["project"].get("extension") and not env.get("loadProject")):
-        note = _apply_db_config(ctx, session)
-        if note:
-            ctx.notes.append(note)
-            log(f"сборка: {note}")
+        targets = runtime_targets(plan, ctx.gate) if session else list(RUNTIME)
+        if not session or targets:           # без намеченных проверок исполнения сверка не нужна (и копия не меняется)
+            note = _apply_db_config(ctx, session, targets)
+            if note:
+                ctx.notes.append(note)
+                log(f"сборка: {note}")
     cfe = env.get("yaxunit")
     ctx.have.update({"ib": True, "yaxunit": bool(cfe and Path(cfe).exists())})
 

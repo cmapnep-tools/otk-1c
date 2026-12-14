@@ -176,6 +176,12 @@ class RunContext:
     def env(self) -> dict:
         return self.cfg["environment"]
 
+    @property
+    def source_root(self) -> Path:
+        """Каталог проверяемой редакции проекта (tree_root / source) — только для сверки с базой; parent
+        (config_root у расширения) сюда не входит."""
+        return Path(self.tree_root) / self.plan["source"]
+
     def designer_root(self, names: list[str] | None = None) -> Path:
         """config_root в формате Конфигуратора: исходники EDT — выгрузка экспорта 1cedtcli из сборки; сборка не
         экспортировала — частичная выгрузка ИБ объектов names (строки -listFile), без names — экспорт сейчас
