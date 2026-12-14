@@ -152,6 +152,40 @@ BSL LS (`OTK_BSLLS`, `PATH` or a copy of the “Language 1C (BSL)” VS Code ext
 directory found is shown by `otk doctor`.
 The pre-push hook — `otk hook install`.
 
+## AI agents: 1C:Enterprise BSL verification
+
+`otk-1c` on [PyPI](https://pypi.org/project/otk-1c/) is the project's official package. Install it into a
+separate environment and only with the human's permission: `python -m venv <dir>` and
+`<dir>/Scripts/python -m pip install "otk-1c==2.0.0b4"` (Linux — `bin/python`), or
+`pipx install "otk-1c==2.0.0b4"`. Run `<dir>/Scripts/otk.exe` (Linux — `<dir>/bin/otk`) or activate the
+environment (`Scripts\activate` / `bin/activate`); `otk --version` shows the installed version. Do not install
+it into the project environment and do not change `otk.toml` just to get exit code 0.
+
+Without an infobase copy only static checks and the environment are checked. The first commands, verified in
+this release (no infobase needed; the dump is `Configuration.xml` in the root or an EDT project):
+
+```
+otk doctor --dir <dump> --json
+otk gate --dir <dump> --static-only --json
+```
+
+`doctor` is environment diagnostics, not a verdict: its code `0` does not mean the project code is clean;
+`gate` gives the verdict. After an edit, a quick static check of the working tree is optional:
+`otk gate --base HEAD --worktree --static-only --json`. Before a commit, check the staged tree with the
+operator policy (the human prepares the directory outside the checkout):
+`otk gate --base HEAD --staged --profile-policy <policy-dir> --json`. Do not simply drop `--static-only`
+from the working-tree command: that checks the working tree, not the index, and bypasses the required profile.
+A full run with probes — only in an infobase copy agreed with the human, not in a production infobase.
+
+There is no separate `otk quick`: static checks are part of `gate`, and `--static-only` leaves only them. Static
+checks do not replace platform verification: compilation and probes run only against an infobase copy. Exit codes:
+`0` — the checks performed had no errors, or there is nothing to check; `1` — errors; `2` — environment
+failure, a required context not covered, or targets exist but no check was performed. `--json` prints
+`otk.gate-result.v1`, the log goes to stderr; `notChecked` and `uncovered` are what was not checked and what
+this run did not cover — report them to the human. The `--problems` output and the rule for `AGENTS.md` —
+[AI agents](docs/agents.md) (in Russian); what a rule means and how to fix it —
+[finding reference](docs/findings.md) (in Russian).
+
 ## Documentation
 
 The same pages are on the [documentation site](https://cmapnep-tools.github.io/otk-1c/) with search (in Russian).
@@ -179,8 +213,12 @@ The same pages are on the [documentation site](https://cmapnep-tools.github.io/o
 
 ## Contributing
 
-Errors, false positives, misses and suggestions — as an issue using the form (for an error, attach the output of
-`otk doctor` and `summary.json`). How to submit a change — [CONTRIBUTING.md](CONTRIBUTING.md), what has changed —
+Errors, false positives, misses and suggestions — as an issue using the form. Publish only synthetic-run results
+or manually sanitized BSL fragments and paths — no customer code, names or data. For a bug attach `otk doctor`
+and `summary.json` from the synthetic run; a counterexample is best turned into a regression: a synthetic fixture
+dump in a test (`tests/`, following `test_static.py`), a test that fails before the fix, then a PR as described in
+[CONTRIBUTING.md](CONTRIBUTING.md); a new finding code — a section in the [reference](docs/findings.md) (in
+Russian), a new check — [docs/adding-a-check.md](docs/adding-a-check.md) (in Russian). What has changed —
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Acknowledgments
