@@ -500,7 +500,7 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
     findings = merge_designer(collect_findings(plan, static, run, dropped_notes), designer, plan["source"])
     findings = locate(findings, plan, read)
     closes = designer_closes(designer)
-    not_checked_ = [{**i, "reasonCode": i.get("reasonCode") or reasons.classify(i.get("reason"))}
+    not_checked_ = [{**i, "reasonCode": reasons.reason_code(i.get("reasonCode"), i.get("reason"))}
                     for i in static_.get("notChecked", []) + run_.get("notChecked", []) + not_checked(plan, run)]
     bslls_gaps = verification.bslls_gaps(plan, static_)
     not_checked_.extend(bslls_gaps)
@@ -563,8 +563,11 @@ def build(plan, static, run, timings, infra_errors=(), read=None, designer=None)
     if admission is not None:
         summary["dbAdmission"] = admission
     # Для прежних run.v1 без dbAdmission сохраняем явные коды пропусков; битое поле не роняет сводку.
-    blocked = {i["reasonCode"] for i in run_.get("notChecked", [])
-               if i.get("reasonCode") in decision.BLOCKING_VERDICTS}
+    blocked = set()
+    for i in run_.get("notChecked", []):
+        code_ = i.get("reasonCode") if isinstance(i, dict) else None
+        if isinstance(code_, str) and code_ in decision.BLOCKING_VERDICTS:
+            blocked.add(code_)
     if isinstance(raw_admission, dict):
         code_ = raw_admission.get("reasonCode")
         if isinstance(code_, str) and code_ in decision.BLOCKING_VERDICTS:

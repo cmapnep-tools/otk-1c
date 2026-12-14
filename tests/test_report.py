@@ -198,6 +198,55 @@ class TestReport(unittest.TestCase):
                     self.assertEqual(schema_check.errors(saved, schema_check.load("summary")), [])
                     self.assertEqual(schema_check.errors(result, schema_check.load("report-result")), [])
 
+    def test_report_normalizes_broken_not_checked_reason_codes(self):
+        """Нестроковый reasonCode в notChecked не роняет report --json и не публикуется: сводка и итог
+        валидны по схемам, корректный base-not-applied остаётся блоком и даёт код 2."""
+        import contextlib
+        import io
+
+        import otk_1c
+        import schema_check
+        from otk_1c import cli
+        from otk_1c.gate import reasons as reasons_mod
+
+        plan = {**PLAN, "schema": "otk.plan.v1", "version": otk_1c.__version__,
+                "modules": [{**PLAN["modules"][0], "owner": "ОбщийМодуль.М", "contexts": ["Server"]}],
+                "requiredContexts": [], "contextsAvailable": ["Server"]}
+        tmp = Path(tempfile.mkdtemp(prefix="otk-test-"))
+        self.addCleanup(rmtree_force, tmp)
+        run_dir = tmp / "r"
+        run_dir.mkdir()
+        (run_dir / "otk.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        good = {"check": "probes-server", "what": "проверка «компиляция на сервере»",
+                "reason": "основная конфигурация не применена к БД", "reasonCode": "base-not-applied"}
+        bad_codes = ([], {}, [1], {"x": 1}, 42, True)
+        blocks = [{"check": "probes-server", "what": f"испорченный код {n}", "reason": "нет подтверждения",
+                   "reasonCode": code} for n, code in enumerate(bad_codes)] + [good]
+        run = {"schema": "otk.run.v1", "version": otk_1c.__version__, "plan": model.plan_id(plan),
+               "timings": {}, "notes": [], "results": [], "notChecked": blocks, "infra": []}
+        (run_dir / "run.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["report", "--repo", str(tmp), "--run-dir", str(run_dir), "--json"])
+        result = json.loads(out.getvalue())
+        self.assertEqual(code, 2)
+        self.assertEqual(result["code"], 2)
+        self.assertIsNone(result["error"], err.getvalue())
+        self.assertIn("конфигурация базы не обновлена", result["summary"]["verdict"])
+        saved = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(schema_check.errors(saved, schema_check.load("summary")), [])
+        self.assertEqual(schema_check.errors(result, schema_check.load("report-result")), [])
+        for summary in (saved, result["summary"]):
+            codes = [i.get("reasonCode") for i in summary["notChecked"]]
+            self.assertTrue(all(isinstance(value, str) for value in codes), codes)
+            self.assertIn("base-not-applied", codes)
+            encoded = json.dumps(summary["notChecked"], ensure_ascii=False)
+            self.assertNotIn("[]", encoded)
+            self.assertNotIn("{}", encoded)
+        gate = reasons_mod.gate_result(saved, run_dir)
+        self.assertEqual(schema_check.errors(gate, schema_check.load("gate-result")), [])
+        self.assertTrue(all(isinstance(i["reasonCode"], str) for i in gate["notChecked"]))
+
     def test_public_text_keeps_paths_and_identifiers(self):
         """Маскирование не съедает пути Linux и хвосты идентификаторов: секрет — только отдельный ключ."""
         for text in ("C:/src/cf/CommonModules/М/Ext/Module.bsl", "A = maxTokens / 2;", 'userToken: "abc"',

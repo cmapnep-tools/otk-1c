@@ -20,9 +20,11 @@
   already changed file or metadata read by `collect` (the configuration file, object descriptions — even when changed
   identically in “before” and “after” or outside the diff; including in “before”), a directory is unavailable or gone
   (even with an empty diff), or the plan was saved by an older version without the `inputDigest`/`inputPaths`
-  fingerprint. `run` rejects the probes before loading the infobase (`input-changed`). Recompute the plan
-  (`otk collect`) or run `gate --worktree` — it snapshots the working tree into a commit and does not depend on later
-  edits.
+  fingerprint. For an extension plan collected with `--parent`/`project.parent` this also covers the parent inputs
+  it read (`parentPaths`/`parentInputDigest`): changing adopted module flags or the configuration file in the parent
+  reports “parent inputs changed after collect”. `run` rejects the probes before loading the infobase
+  (`input-changed`). Recompute the plan (`otk collect`) or run `gate --worktree` — it snapshots the working tree
+  into a commit and does not depend on later edits.
 - **“matches an OTK service extension”** — `project.extension` or a scenario extension is named `otk`, `YAXUNIT`,
   `otk_check`, `otkc_control` or `otk_avail` (case-insensitive): OTK would overwrite or delete it when returning the
   production infobase, so the run is rejected with a settings error (`config-invalid`) before any load. Use another

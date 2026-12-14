@@ -792,6 +792,8 @@ def _add_collect(sub):
     g.add_argument("--head", default="HEAD")
     g.add_argument("--worktree", action="store_true", help="сравнить с рабочим деревом")
     c.add_argument("--source", help="каталог выгрузки относительно корня репозитория")
+    c.add_argument("--parent", help="выгрузка основной конфигурации (для расширения): флаги заимствованных "
+                                    "общих модулей; её прочитанные входы входят в отпечаток плана")
     c.add_argument("--out", help="файл плана ('-' — stdout)")
 
 
