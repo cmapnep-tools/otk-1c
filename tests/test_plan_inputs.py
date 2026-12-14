@@ -280,6 +280,117 @@ class PlanInputsTest(unittest.TestCase):
         self.assertIn("изменились", str(error.exception))
         self.assertIn("основной конфигурации", str(error.exception))
 
+    def test_parent_case_sensitive_dirs_use_samefile_identity(self):
+        """На Windows каталог NTFS может быть чувствителен к регистру: Main и main — разные выгрузки. Привязка
+        плана сравнивает идентичность каталогов через samefile, а не normcase; подмена Main на main (у main включён
+        Server) отклоняется input-changed до проб. На обычной ФС различие эмулируется подменой samefile."""
+        base = self.tmp / "case"
+        upper, lower = base / "Main", base / "main"
+        write(upper, "Configuration.xml", CONFIG)
+        write(upper, "CommonModules/М.xml", CLIENT_FLAGS)
+        ext = self.tmp / "case-ext"
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, M_PATH, HEAD_MODULE)
+        plan = collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=upper)
+        self.assertEqual(Path(plan["parentDir"]), upper.resolve())
+        try:
+            lower.mkdir()
+            distinct = True
+        except FileExistsError:
+            distinct = False
+        if distinct:
+            write(lower, "Configuration.xml", CONFIG)
+            write(lower, "CommonModules/М.xml", FLAGS)
+        cfg = config._merge(self.cfg, {"project": {"parent": str(lower)}})
+        if distinct:
+            samefile_patch = mock.patch.object(changes.os.path, "samefile", wraps=os.path.samefile)
+        else:
+            samefile_patch = mock.patch.object(changes.os.path, "samefile", return_value=False)
+        with samefile_patch as samefile, \
+                mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")), \
+                mock.patch.object(runner, "Platform", side_effect=AssertionError("платформа не нужна")), \
+                mock.patch.object(runner.userbase, "Session", side_effect=AssertionError("сеанс не нужен")):
+            with self.assertRaises(InfraError) as error:
+                runner.run(self.tmp, plan, cfg, self.tmp / "run-case", self.tmp, log=lambda *_a: None)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("не совпадает", str(error.exception))
+        self.assertIn("основной конфигурации", str(error.exception))
+        self.assertTrue(samefile.called)
+
+    def test_parent_digest_uses_runtime_parent_path(self):
+        """Отпечаток входов родителя считается по разрешённому каталогу запуска, который получает исполнение, а
+        не по строке parentDir плана: при разных флагах в B проверка читает B и даёт input-changed."""
+        ext = self.tmp / "path-ext"
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, M_PATH, HEAD_MODULE)
+        main_a, main_b = self.tmp / "path-a", self.tmp / "path-b"
+        for directory, flags in ((main_a, CLIENT_FLAGS), (main_b, FLAGS)):
+            write(directory, "Configuration.xml", CONFIG)
+            write(directory, "CommonModules/М.xml", flags)
+        plan = collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=main_a)
+        with mock.patch.object(changes.os.path, "samefile", return_value=True) as samefile:
+            with self.assertRaises(InfraError) as error:
+                changes.verify_plan_inputs(self.tmp, plan, parent=main_b)
+        self.assertTrue(samefile.called)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("изменились", str(error.exception))
+        self.assertIn("основной конфигурации", str(error.exception))
+
+    def test_parent_binding_accepts_same_dir_spellings_and_parent_digest(self):
+        """Тот же каталог в разном написании (абсолютный/относительный, . и .., symlink) — одна выгрузка;
+        parentDigest пропускает сверку содержимого, но не чужой путь; без явного parent входы сверяются по
+        parentDir плана, несуществующий путь — отказ input-changed."""
+        ext = self.tmp / "same-ext"
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, M_PATH, HEAD_MODULE)
+        main = self.tmp / "same-main"
+        write(main, "Configuration.xml", CONFIG)
+        write(main, "CommonModules/М.xml", CLIENT_FLAGS)
+        plan = collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=main)
+        sub = main / "sub"
+        sub.mkdir()
+        variants = {"absolute": main.resolve(), "dot": main / ".", "dotdot": sub / ".."}
+        cwd = Path.cwd()
+        os.chdir(self.tmp)
+        try:
+            variants["relative"] = "same-main"
+            for label, variant in variants.items():
+                with self.subTest(variant=label):
+                    changes.verify_plan_inputs(self.tmp, plan, parent=variant)
+        finally:
+            os.chdir(cwd)
+        link = self.tmp / "same-link"
+        try:
+            os.symlink(main, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            link = None
+        if link is not None:
+            changes.verify_plan_inputs(self.tmp, plan, parent=link)
+        missing = self.tmp / "same-missing"
+        with self.assertRaises(InfraError) as error:
+            changes.verify_plan_inputs(self.tmp, plan, parent=missing)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("не совпадает", str(error.exception))
+
+        changes.verify_plan_inputs(self.tmp, plan)                 # старый вызов без parent — по parentDir
+        write(main, "CommonModules/М.xml", FLAGS)
+        with self.assertRaises(InfraError) as error:
+            changes.verify_plan_inputs(self.tmp, plan)
+        self.assertIn("изменились", str(error.exception))
+
+        snapshot = {**plan, "parentDigest": "gate-snapshot"}
+        changes.verify_plan_inputs(self.tmp, snapshot, parent=main)  # снимок gate сверяет содержимое сам
+        other = self.tmp / "same-other"
+        write(other, "Configuration.xml", CONFIG)
+        write(other, "CommonModules/М.xml", FLAGS)
+        with self.assertRaises(InfraError) as error:
+            changes.verify_plan_inputs(self.tmp, snapshot, parent=other)
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("не совпадает", str(error.exception))
+
     def test_cli_run_rejects_parent_path_switch(self):
         """Проверка и исполнение используют один разрешённый каталог родителя: подмена пути A на B в --parent
         или project.parent отклоняет старый план до открытия платформы и сеанса, а не проверяет файлы A."""

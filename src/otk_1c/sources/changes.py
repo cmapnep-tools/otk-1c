@@ -151,7 +151,13 @@ _UNSET = object()
 
 
 def _same_dir(left, right) -> bool:
-    return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
+    """Идентичность существующих каталогов по файловой системе (samefile), а не по строке пути с normcase:
+    на Windows каталог NTFS может быть чувствителен к регистру, и Main с main — разные выгрузки. Несуществующий
+    или недоступный путь — не совпадение (вызывающий отвечает отказом input-changed)."""
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
 
 
 def _verify_parent_binding(plan: dict, parent) -> None:
@@ -183,21 +189,25 @@ def _verify_parent_binding(plan: dict, parent) -> None:
                          code="input-changed")
 
 
-def _verify_parent_inputs(plan: dict) -> None:
+def _verify_parent_inputs(plan: dict, parent=_UNSET) -> None:
     """Сверка прочитанных collect входов основной конфигурации (родителя расширения) с её текущим состоянием.
     Снимок parent, снятый gate (parentDigest), проверяет сам gate; для отдельного плана collect входы родителя
-    сверяются здесь — иначе старый план не назначил бы серверные пробы после изменения флагов в родителе."""
+    сверяются здесь — иначе старый план не назначил бы серверные пробы после изменения флагов в родителе.
+    parent — разрешённый каталог запуска (тот же, что пойдёт исполнителю): отпечаток считается по нему, а не по
+    строке parentDir плана; без него (старые вызовы) — по parentDir плана."""
     if plan.get("parentDigest"):
         return
-    parent = plan.get("parentDir")
+    planned = plan.get("parentDir")
+    if parent is _UNSET:
+        parent = planned
     if parent is None:
-        if "parentPaths" in plan or "parentInputDigest" in plan:
+        if planned is not None or "parentPaths" in plan or "parentInputDigest" in plan:
             raise InfraError("план сохранён без отпечатка входов основной конфигурации: пересчитайте план "
                              "(otk collect)", code="input-changed")
         return
     paths = plan.get("parentPaths")
     expected = plan.get("parentInputDigest")
-    if (not isinstance(parent, str) or not parent or not isinstance(paths, list)
+    if (not isinstance(planned, str) or not planned or not isinstance(paths, list)
             or not all(isinstance(p, str) and p for p in paths)
             or not isinstance(expected, str) or not expected):
         raise InfraError("план сохранён без отпечатка входов основной конфигурации: пересчитайте план "
@@ -227,7 +237,7 @@ def verify_plan_inputs(repo, plan: dict, *, parent=_UNSET) -> None:
         raise InfraError(f"входы плана недоступны: {e} — пересчитайте план: otk collect",
                          code="input-changed") from e
     if inputs is None:
-        _verify_parent_inputs(plan)
+        _verify_parent_inputs(plan, parent)
         return
     current, digest = inputs
     if sorted(changed_files(plan)) != sorted(current):
@@ -240,4 +250,4 @@ def verify_plan_inputs(repo, plan: dict, *, parent=_UNSET) -> None:
     if expected != digest:
         raise InfraError("содержимое входов плана изменилось после collect: пересчитайте план (otk collect)",
                          code="input-changed")
-    _verify_parent_inputs(plan)
+    _verify_parent_inputs(plan, parent)
