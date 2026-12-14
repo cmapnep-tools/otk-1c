@@ -50,6 +50,18 @@ def environment(cfg):
     out["yaxunit"] = (bool(cfe and Path(cfe).exists()), cfe or "не задан (--yaxunit; ОТК его не скачивает)")
     if env.get("connection") and env.get("preinstalledTools") is True:
         out["yaxunit"] = (True, "предустановленные YAxUnit и otk по настройке, проверяются при запуске")
+    if env.get("executors", {}).get("server", "auto") == "yaxunit":
+        # наличие YAxUnit и готовность допуска через него — разные вещи: без preinstalledTools и ibcmd для
+        # файловой ИБ пробы YAxUnit доступны, а допуск к рабочей базе (КонфигурацияИзменена) — нет
+        preinstalled = bool(env.get("connection") and env.get("preinstalledTools") is True)
+        ibcmd_ok = bool(version) and platform.ibcmd_installed(bin_dir) and platform.ib_path(env) is not None
+        if preinstalled:
+            out["yaxunit-admission"] = (True, "допуск YAxUnit: preinstalledTools = true")
+        elif ibcmd_ok:
+            out["yaxunit-admission"] = (True, "допуск YAxUnit: файловая ИБ и ibcmd")
+        else:
+            out["yaxunit-admission"] = (False, "допуск YAxUnit недоступен: нужны preinstalledTools = true или "
+                                               "ibcmd для файловой ИБ (наличие YAxUnit — отдельно, yaxunit)")
     if not platform.WINDOWS:
         out["display"] = desktop.display_status()
         out["com"] = (False, "только Windows")

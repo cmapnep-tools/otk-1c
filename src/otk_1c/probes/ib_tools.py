@@ -20,6 +20,10 @@ EXT = "otk"
 MODULE = "otk_ТестыПроб"
 YAX_NAME = "YAXUNIT"          # имя расширения внутри .cfe
 YAX_LANGUAGE = "Русский"      # язык, который заимствует YAxUnit
+# Имена служебных расширений ОТК: ib_tools.EXT/YAX_NAME, extended_check.EXT, designer_check.CONTROL_EXT,
+# availability.EXT. Расширение проекта или сценарное с таким именем (без учёта регистра) ОТК перезапишет
+# или удалит при возврате рабочей базы — запуск отклоняется до любой загрузки.
+RESERVED_NAMES = ("otk", "yaxunit", "otk_check", "otkc_control", "otk_avail")
 _TEMPLATE = Path(__file__).parent.parent / "onec" / f"{MODULE}.bsl"
 # Потолок формата файлов ОТК: 2.20 проверен на 8.3.27 и 8.5.1. Конфигуратор не грузит выгрузку из файлов
 # разных версий, а версия выше платформы — «Неизвестная версия формата».
@@ -105,6 +109,23 @@ def require_format(config_root, bin_dir):
         raise InfraError(f"формат выгрузки {dump} новее платформы {platform_version(bin_dir)} (до {platform}): "
                          "выгрузку этой платформой не загрузить — проверьте платформой новее или возьмите выгрузку "
                          "этой платформы", code="format-unsupported")
+
+
+def reserved_name(name):
+    """Имя служебного расширения ОТК, совпадающее с name без учёта регистра, или None."""
+    if not isinstance(name, str) or not name:
+        return None
+    folded = name.casefold()
+    return next((n for n in RESERVED_NAMES if n.casefold() == folded), None)
+
+
+def check_name(name, what="расширение"):
+    """Ошибка настройки до любой загрузки: имя расширения проекта или сценарного не должно совпадать со
+    служебным расширением ОТК."""
+    reserved = reserved_name(name)
+    if reserved:
+        raise InfraError(f"{what} «{name}» совпадает со служебным расширением ОТК «{reserved}»: задайте другое имя",
+                         code="config-invalid")
 
 
 def write(path, text):

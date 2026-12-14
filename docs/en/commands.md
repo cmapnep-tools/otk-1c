@@ -42,6 +42,11 @@ updates; for `scaffold` the external draft command is not run.
 `gate` and `report` print a brief summary (see [“Brief summary in the console”](../report.md#краткая-сводка-в-консоли)
 (in Russian)); `--full` — the whole one.
 
+The plan of `collect --worktree` and `collect --dir --base-dir` is bound to the diff of its inputs: if the working
+tree or the “before”/“after” directories changed after `collect`, `run` with such a plan rejects the probes before
+loading the infobase (`input-changed`) and asks to recompute the plan (`otk collect`). `gate --worktree` snapshots the
+working tree into a commit and does not depend on later edits.
+
 ## Command line only
 
 OTK works from the downloaded directory (`otk.cmd` / `otk.sh` in the root, Python 3.11+ is required) without

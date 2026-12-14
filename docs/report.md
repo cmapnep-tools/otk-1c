@@ -45,11 +45,14 @@
 
 Публичные отчёты строятся по allowlist. В `summary.json` входят: `schema`, `version`, `code`, `verdict`, `base`,
 `head`, счётчики `modules` и `queries`, `findings`, `notChecked`, `uncovered`, `notes`, `infra`, `scenarios`,
-`smoke`, `timings` и сводные поля `designer`. Находка содержит только `severity`, `step`, `rule`, `file`, `line`,
+`smoke`, `dbAdmission`, `timings` и сводные поля `designer`. Находка содержит только `severity`, `step`, `rule`, `file`, `line`,
 `column`, `message`, `count`, `context`, `object`, `method`, `place`, одну строку `text` и `sources` (`step`,
 `rule`, `context`, `message`, `modes`). Причины содержат `check`, `what`, `file`, `line`, `reason`, `reasonCode`,
 `needs`; непокрытые проверки — `owner`, `file`, `context`, `needs`, `reason`; инфраструктурные причины — только
-`reasonCode` и `message`.
+`reasonCode` и `message`. `dbAdmission` содержит только поля схемы: `provider` (`null`, `com`, `yaxunit`),
+`revision` (`present`, `mismatch`, `unknown`, `vendor`), `application` (`applied`, `pending`, `unknown`,
+`not-checked`), счётчики `compared`, `mismatched`, `unchecked` и `reasonCode` (`null`, `revision-missing`,
+`base-not-applied`, `base-check-failed`); прочие поля и неверные значения отбрасываются.
 
 Сериализатор и текстовые форматтеры отбрасывают неизвестные поля, маскируют пароли и строки соединения, включая
 значения в JSON-фрагментах. Полный текст

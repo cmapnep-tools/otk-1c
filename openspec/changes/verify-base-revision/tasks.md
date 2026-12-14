@@ -45,3 +45,16 @@
   `revision-missing`; для `present` и `--vendor --connection` поведение прежнее.
 - [x] 4.2 Тесты: отсутствие `com.run` и `db_config_changed` при расхождении/неподтверждённой редакции;
   документация различает `com.available` и `Connect`.
+
+## 5. Ревью PR #82: свежесть входов, зарезервированные имена, dbAdmission в публичной сводке
+
+- [x] 5.1 `sources/changes.py`: сверка текущего диффа с планом для `collect --worktree` (git) и `collect_dirs`
+  (`headDir`/`baseDir`) до открытия базы; расхождение или недоступность входов — `input-changed` с рекомендацией
+  `otk collect`; `gate --worktree` опирается на снимок `headSha`.
+- [x] 5.2 Зарезервированные имена расширений ОТК (`otk`, `YAXUNIT`, `otk_check`, `otkc_control`, `otk_avail`,
+  без учёта регистра): проверка в `runner`, `scenarios`, `userbase.load_project_extension`, `designer_step`,
+  `build` до любой загрузки и до guard/платформы; тесты сценария, расширения проекта и регистра.
+- [x] 5.3 `dbAdmission` в публичной сводке (`public.py`): allowlist полей схемы; тест `report --json` и
+  записанного `summary.json`.
+- [x] 5.4 `doctor`: строка `yaxunit-admission` при `executors.server = "yaxunit"` (наличие YAxUnit и допуск через
+  него различаются); `base_notes` не утверждает про «было» в рабочей базе; документация, OpenSpec, CHANGELOG.

@@ -98,6 +98,50 @@ class TestReport(unittest.TestCase):
         self.assertIn("[строка соединения скрыта]", encoded)
         self.assertEqual(public["findings"][0]["text"], "Х = 1;")
 
+    def test_public_summary_keeps_db_admission(self):
+        import contextlib
+        import io
+
+        import otk_1c
+        import schema_check
+        from otk_1c import cli
+
+        plan = {**PLAN, "schema": "otk.plan.v1", "version": otk_1c.__version__,
+                "modules": [{**PLAN["modules"][0], "owner": "ОбщийМодуль.М", "contexts": ["Server"]}],
+                "requiredContexts": [], "contextsAvailable": ["Server"]}
+        admission = {"provider": "yaxunit", "revision": "present", "application": "applied",
+                     "compared": 1, "mismatched": 0, "unchecked": 0, "reasonCode": None,
+                     "private": "лишнее поле"}
+        tmp = Path(tempfile.mkdtemp(prefix="otk-test-"))
+        self.addCleanup(rmtree_force, tmp)
+        run_dir = tmp / "r"
+        run_dir.mkdir()
+        (run_dir / "otk.json").write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        run = {"schema": "otk.run.v1", "version": otk_1c.__version__, "plan": model.plan_id(plan),
+               "timings": {}, "notes": [], "results": [], "notChecked": [], "infra": [],
+               "dbAdmission": admission}
+        (run_dir / "run.json").write_text(json.dumps(run, ensure_ascii=False), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["report", "--repo", str(tmp), "--run-dir", str(run_dir), "--json"])
+        result = json.loads(out.getvalue())
+        self.assertEqual(code, result["code"])
+        self.assertIsNone(result["error"], err.getvalue())
+        expected = {k: admission[k] for k in ("provider", "revision", "application", "compared",
+                                              "mismatched", "unchecked", "reasonCode")}
+        self.assertEqual(result["summary"]["dbAdmission"], expected)
+        saved = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["dbAdmission"], expected)
+        self.assertNotIn("private", json.dumps(saved, ensure_ascii=False))
+        self.assertEqual(schema_check.errors(saved, schema_check.load("summary")), [])
+        self.assertEqual(schema_check.errors(result, schema_check.load("report-result")), [])
+        filtered = public.public_summary({"dbAdmission": {
+            "provider": "other", "revision": "present", "application": "applied", "compared": True,
+            "mismatched": 0, "unchecked": -1, "reasonCode": None}})
+        self.assertEqual(filtered["dbAdmission"], {"revision": "present", "application": "applied",
+                                                   "mismatched": 0, "reasonCode": None})
+        self.assertNotIn("dbAdmission", public.public_summary({"dbAdmission": "строка"}))
+
     def test_public_text_keeps_paths_and_identifiers(self):
         """Маскирование не съедает пути Linux и хвосты идентификаторов: секрет — только отдельный ключ."""
         for text in ("C:/src/cf/CommonModules/М/Ext/Module.bsl", "A = maxTokens / 2;", 'userToken: "abc"',

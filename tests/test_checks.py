@@ -96,6 +96,29 @@ class EnvironmentTest(unittest.TestCase):
             (tmp / platform.exe_name("ibcmd")).write_bytes(b"")
             self.assertTrue(doctor._ibcmd(tmp, {})[0])
 
+    def test_yaxunit_admission_separate_from_presence(self):
+        """server = yaxunit: наличие YAxUnit и готовность допуска через него различаются подсказкой doctor."""
+        tmp = Path(tempfile.mkdtemp()) / "8.3.27.2342" / "bin"
+        tmp.mkdir(parents=True)
+        cfe = tmp.parent / "YAxUnit.cfe"
+        cfe.write_bytes(b"")
+        base = {"executors": {"server": "yaxunit"}, "connection": "/Sserver\\base",
+                "yaxunit": str(cfe), "platform": str(tmp)}
+        with (mock.patch("otk_1c.probes.platform.WINDOWS", True),
+              mock.patch("otk_1c.probes.executors.com.available", return_value=(True, "")),
+              mock.patch("otk_1c.gate.doctor.platform_api.open_help", side_effect=RuntimeError("нет"))):
+            found = doctor.environment({"environment": base})
+            self.assertTrue(found["yaxunit"][0])
+            self.assertFalse(found["yaxunit-admission"][0])
+            self.assertIn("preinstalledTools", found["yaxunit-admission"][1])
+            found = doctor.environment({"environment": {**base, "preinstalledTools": True}})
+            self.assertTrue(found["yaxunit-admission"][0])
+            found = doctor.environment({"environment": {**base, "connection": "/Fbase"}})
+            self.assertFalse(found["yaxunit-admission"][0])
+            (tmp / platform.exe_name("ibcmd")).write_bytes(b"")
+            found = doctor.environment({"environment": {**base, "connection": "/Fbase"}})
+            self.assertTrue(found["yaxunit-admission"][0])
+
     def test_linux_display(self):
         """Linux: без дисплея (нет Xvfb и DISPLAY) копия ИБ бесполезна — пробы недоступны, статика доступна."""
         with tempfile.TemporaryDirectory() as tmp:

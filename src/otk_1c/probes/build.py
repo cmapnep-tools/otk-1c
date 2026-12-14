@@ -28,7 +28,7 @@ from pathlib import Path
 from ..errors import InfraError
 from ..sources import gitdiff, layout, workspace
 from ..sources.changes import changed_files
-from . import edt, ordinary_form
+from . import edt, ib_tools, ordinary_form
 
 # «[ERROR] Файл - <путь>: <текст>» (ibcmd) и «Файл - <путь>: <текст>» (Конфигуратор): ошибка в исходниках
 _FILE_ERROR = re.compile(r"^(?:\[ERROR\]\s*)?(?:Файл|File) - (.+?\.(?:xml|bsl|txt|html|json)): (.+?)\s*$", re.M | re.I)
@@ -226,6 +226,8 @@ def ensure_ib(platform, extension=None):
 def build(repo, head_sha, src, source_root, platform, run_dir, extension=None, full=False, assume_current=False):
     """source_root — каталог с выгрузкой редакции head_sha (рабочее дерево или извлечённая редакция).
     Возвращает словарь с описанием выполненного шага."""
+    if extension:
+        ib_tools.check_name(extension, what="расширение проекта")
     tree = tree_hash(repo, head_sha, src)
     platform.lock()                       # до чтения состояния: другой прогон мог бы сменить его после
     created = not assume_current and ensure_ib(platform, extension)
@@ -259,6 +261,8 @@ def _commit_exists(repo, sha):
 def build_dirs(plan, platform, run_dir, extension=None, full=False, assume_current=False):
     """Сборка без git: контракт — в копии ИБ уже выгрузка plan["baseDir"]; загружаются отличия plan["headDir"]
     (без baseDir или full — полная загрузка)."""
+    if extension:
+        ib_tools.check_name(extension, what="расширение проекта")
     platform.lock()
     if assume_current:
         state = load_state(run_dir, platform.ib)

@@ -47,6 +47,7 @@ class Session:
 
     def load_project_extension(self, dump, name):
         """Загрузить проверяемую редакцию расширения проекта (прежнее — сохранено). LoadError — ошибки файлов."""
+        ib_tools.check_name(name, what="расширение проекта")
         self.guard(name, tool=False)
         src_layout = layout.detect(dump)
         dump, _ = build.loadable(self.platform, self.platform.run_dir, dump)     # исходники EDT — через экспорт

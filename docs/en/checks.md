@@ -104,6 +104,11 @@ skipped when looking for scenarios; it is convenient to add `tests/cfe/YAXUNIT` 
 test panel of VS Code, the engine and the test extension must be loaded into the profile infobase (“Load test
 extensions”) — without the engine 1C opens and waits, and there is no report.
 
+The name of a scenario extension and `project.extension` must not match OTK's service extensions (`otk`, `YAXUNIT`,
+`otk_check`, `otkc_control`, `otk_avail`), case-insensitively: otherwise OTK would overwrite or delete that extension
+when returning the production infobase. Such a name is rejected with a settings error (`config-invalid`) before any
+load and before the production infobase is opened.
+
 ### Test stubs
 
 `otk scaffold [--base <ref>] [--head <ref>] [--extension <имя>] [--no-draft]` — for the changed methods (by default:
