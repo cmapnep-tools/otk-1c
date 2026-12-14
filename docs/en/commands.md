@@ -42,6 +42,12 @@ updates; for `scaffold` the external draft command is not run.
 `gate` and `report` print a brief summary (see [“Brief summary in the console”](../report.md#краткая-сводка-в-консоли)
 (in Russian)); `--full` — the whole one.
 
+A save between parsing and fingerprinting stops `collect` with `input-changed`.
+After checks finish, `gate --dir` verifies the plan inputs again. A mismatch produces exit code 2
+even on a later `report`. Standalone `run` verifies the inputs before writing results.
+Rebuild the plan and retry. Verification does not lock files. A temporary change reverted between
+reads can go undetected. The `--vendor` mode uses its own dumps.
+
 The plan of `collect --worktree` and `collect --dir --base-dir` is bound to the diff and content of its inputs
 (`inputDigest` fingerprint over changed files and the inputs `collect` actually read — the configuration file,
 object and form descriptions such as `CommonModules/*.xml`, `*.mdo`, including files outside the diff and files

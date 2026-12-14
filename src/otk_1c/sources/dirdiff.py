@@ -41,7 +41,7 @@ def fill_lines(change, base_text, head_text):
             change.deleted_at.update({max(j1, 1), j1 + 1})
 
 
-def changes(base_dir, head_dir, is_module):
+def changes(base_dir, head_dir, is_module, *, read_file=read):
     """Изменённые файлы head_dir относительно base_dir (None — все файлы добавлены). Строки — только у
     изменённых модулей (is_module(rel))."""
     head = files(head_dir)
@@ -57,7 +57,10 @@ def changes(base_dir, head_dir, is_module):
             elif not os.path.samefile(base[rel], head[rel]) and not filecmp.cmp(base[rel], head[rel], shallow=False):
                 ch = FileChange("M", rel)
                 if is_module(rel):
-                    fill_lines(ch, read(base_dir, rel), read(head_dir, rel))
+                    before, after = read_file(base_dir, rel), read_file(head_dir, rel)
+                    if before is None or after is None:
+                        raise FileNotFoundError(rel)
+                    fill_lines(ch, before, after)
                 out.append(ch)
     finally:
         filecmp.clear_cache()

@@ -656,6 +656,51 @@ class PlanInputsTest(unittest.TestCase):
             changes.verify_plan_inputs(self.tmp, gone)
         self.assertEqual(error.exception.code, "input-changed")
 
+    def test_worktree_save_during_diff(self):
+        repo, src = self.git_repo()
+        original = gitdiff.fill_lines_batch
+
+        def save(*args):
+            original(*args)
+            write(src, M_PATH, HEAD_MODULE + "\n// changed")
+
+        with mock.patch.object(gitdiff, "fill_lines_batch", save), self.assertRaises(InfraError) as error:
+            collect.collect(repo, "HEAD", gitdiff.WORKTREE, "src/cf", ["Server"])
+        self.assertEqual(error.exception.code, "input-changed")
+
+    def test_parent_save_during_collect(self):
+        parent, ext = self.tmp / "main", self.tmp / "ext"
+        write(parent, "Configuration.xml", CONFIG)
+        write(parent, "CommonModules/М.xml", CLIENT_FLAGS)
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, M_PATH, HEAD_MODULE)
+        original = collect._collect
+
+        def save(*args):
+            plan = original(*args)
+            write(parent, "CommonModules/М.xml", FLAGS)
+            return plan
+
+        with mock.patch.object(collect, "_collect", save), self.assertRaises(InfraError) as error:
+            collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=parent)
+        self.assertEqual(error.exception.code, "input-changed")
+
+    def test_standalone_run_rechecks_base_before_writing(self):
+        old, new = self.tmp / "old", self.tmp / "new"
+        fill_dirs(old, BASE_MODULE, B_MODULE)
+        fill_dirs(new, HEAD_MODULE, B_MODULE)
+        plan = collect.collect_dirs(old, new, ["Server"])
+
+        def save(*args, **kwargs):
+            write(old, M_PATH, BASE_MODULE + "\n// changed")
+            return dict(EMPTY_RUN)
+
+        with mock.patch.object(runner, "_run", save), self.assertRaises(InfraError) as error:
+            runner.run(self.tmp, plan, self.cfg, self.tmp / "run", new, gate=checks.Gate(self.cfg))
+        self.assertEqual(error.exception.code, "input-changed")
+        self.assertFalse((self.tmp / "run/run.json").exists())
+
     def test_gate_worktree_plan_uses_snapshot(self):
         repo, src = self.git_repo()
         cfg = config._merge(config.load(repo), {"checks": {"bslls": "off", "platform-api": "off"}})
