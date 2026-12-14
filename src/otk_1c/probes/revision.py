@@ -11,8 +11,9 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..sources import gitdiff, layout
-from . import build, edt
+from ..sources import layout
+from ..sources.changes import changed_files
+from . import edt
 
 BOM = b"\xef\xbb\xbf"
 # служебные файлы выгрузки Конфигуратора: попадают в план как metadata, но объекта конфигурации не меняют
@@ -57,22 +58,6 @@ def normalize(data: bytes) -> bytes:
 def _service_file(rel: str) -> bool:
     """Служебный файл выгрузки (ConfigDumpInfo.xml): в план попадает как metadata, но сверке не подлежит."""
     return rel.rsplit("/", 1)[-1].casefold() in SERVICE_FILES
-
-
-def _changes(repo: Path, plan: dict) -> list[tuple[str, str]]:
-    """Изменённые файлы плана (статус, путь от корня исходников): plan для --dir, gitdiff для git."""
-    if plan.get("headDir"):
-        modules = [m for m in plan.get("modules", []) if m.get("reason") != "dependent"]
-        return build._dir_changes({**plan, "modules": modules})
-    base, head = plan.get("baseSha"), plan.get("headSha")
-    if not base:
-        raise gitdiff.GitError("в плане нет baseSha")
-    prefix = gitdiff.source_prefix(plan.get("source", ""))
-    out = []
-    for change in gitdiff.changes(repo, base, head or gitdiff.WORKTREE, prefix):
-        rel = change.path[len(prefix):] if prefix and change.path.startswith(prefix) else change.path
-        out.append((change.status, rel))
-    return out
 
 
 def _object_name(a: layout.Addr) -> str | None:
@@ -145,9 +130,9 @@ def revision_state(platform, source_root, plan: dict, repo, run_dir) -> Revision
     fmt = plan.get("sourceFormat")
     lay = layout.get(fmt) if fmt in layout.FORMATS else (layout.detect(source_root) or layout.DESIGNER)
     try:
-        changes = _changes(Path(repo), plan)
-    except Exception as exc:  # noqa: BLE001 - нет диффа плана: редакция не подтверждена
-        return RevisionState("unknown", detail=f"не удалось получить изменения плана: {exc}")
+        changes = changed_files(plan)
+    except (KeyError, TypeError, AttributeError):
+        return RevisionState("unknown", detail="неполный перечень изменений плана")
     targets, unchecked, ignored = _targets(changes, lay)
     if not targets:
         if unchecked:

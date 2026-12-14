@@ -165,6 +165,7 @@ class RunContext:
     handed: dict = field(default_factory=dict)
     results: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    admission: dict = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
     tools_ready: bool = False
     tools_conflict: str = ""   # конфликт имён YAxUnit не устранён — следующим запускам YAxUnit не повторять
@@ -225,6 +226,8 @@ class RunContext:
 class Executor(Protocol):
     name: str                  # ключ времени в run.json timings
     checks: tuple              # проверки реестра checks.CHECKS, которые он выполняет
+
+    def execution_targets(self, plan: dict) -> dict[str, bool]: ...
 
     def select(self, ctx: RunContext) -> Any:
         """Что проверять (решения реестра — ctx.gate.ready); пусто — не запускать, если ничего не передано.

@@ -27,6 +27,7 @@ from pathlib import Path
 
 from ..errors import InfraError
 from ..sources import gitdiff, layout, workspace
+from ..sources.changes import changed_files
 from . import edt, ordinary_form
 
 # «[ERROR] Файл - <путь>: <текст>» (ibcmd) и «Файл - <путь>: <текст>» (Конфигуратор): ошибка в исходниках
@@ -170,18 +171,11 @@ def plan_load(repo, src, from_sha, to_sha, lay=layout.DESIGNER):
     return _load_list(_git_changes(repo, src, from_sha, to_sha), lay)
 
 
-def _dir_changes(plan):
-    changes = [("R" if m.get("renamedFrom") else m["status"], m["path"]) for m in plan["modules"]]
-    changes += [("D", m["path"]) for m in plan["removedModules"]]
-    changes += [("R" if m.get("renamedFrom") else m["status"], m["path"]) for m in plan["metadata"]]
-    return changes
-
-
 def plan_load_dirs(plan):
     """Частичная загрузка без git — по изменениям плана (baseDir -> headDir); None — полная."""
     if not plan.get("baseDir"):
         return None
-    return _load_list(_dir_changes(plan), layout.get(plan.get("sourceFormat")))
+    return _load_list(changed_files(plan), layout.get(plan.get("sourceFormat")))
 
 
 def plan_from_state(repo, src, source_root, state, head_sha, ib, full=False, extension=None):
@@ -276,7 +270,7 @@ def build_dirs(plan, platform, run_dir, extension=None, full=False, assume_curre
     state = None if created else load_state(run_dir, platform.ib)
     new_state = {"ib": str(platform.ib), "commit": None, "tree": None, "dir": plan["headDir"], "extension": extension}
     files = None if full or created else plan_load_dirs(plan)
-    modules = edt_modules(_dir_changes(plan), layout.get(plan.get("sourceFormat")), extension) if files else None
+    modules = edt_modules(changed_files(plan), layout.get(plan.get("sourceFormat")), extension) if files else None
     res = _load(platform, run_dir, Path(plan["headDir"]), files, extension, state, new_state, modules)
     if created:
         return {**res, "created": True}

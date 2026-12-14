@@ -181,14 +181,20 @@ class RevisionBoundaryTest(unittest.TestCase):
             return [result("yaxunit", "query" if spec["kind"] == "query" else "probe", entry, ctx, "ok")
                     for entry, ctx, spec in items], "примечание YAxUnit"
 
+        def fake_admission(platform, run_dir, timeout=90):
+            platform.calls.append("admission.yax")
+            return False
+
         with (
             mock.patch.object(runner, "Platform", return_value=platform),
             mock.patch.object(runner, "db_config_changed", fake_changed),
             mock.patch.object(runner, "install_tools", lambda *a, **k: "установлены"),
+            mock.patch.object(platform, "ibcmd_usable", return_value=True),
             mock.patch.object(com, "available",
                               return_value=(True, "") if com_available else (False, "COM недоступен (тест)")),
             mock.patch.object(com, "run", fake_com_run),
             mock.patch.object(yaxunit, "run", fake_yax_run),
+            mock.patch.object(yaxunit, "application_changed", fake_admission),
         ):
             res = pipeline.gate_run(repo, cfg, tmp / "run",
                                     pipeline.GateOptions(head_dir=new, base_dir=old), log=lambda *x: None)
@@ -579,9 +585,12 @@ class RevisionBoundaryTest(unittest.TestCase):
                                     server_mode="yaxunit", com_available=False, db_matches_source=True)
         self.assertEqual(res["code"], 0, res)
         dump, yax = self.first_call(calls, "/DumpConfigToFiles"), self.first_call(calls, "yaxunit.run")
+        admission = self.first_call(calls, "admission.yax")
         self.assertIsNotNone(dump, calls)
+        self.assertIsNotNone(admission, calls)
         self.assertIsNotNone(yax, calls)
-        self.assertLess(dump, yax)
+        self.assertLess(dump, admission)
+        self.assertLess(admission, yax)
         self.assertIn("ThinClient:expr:", calls[yax])
         res, calls = self.gate_real(files_old=old_files, files_new=new_files,
                                     checks_cfg={"probes-client": "auto"}, with_yaxunit=True,
@@ -589,6 +598,7 @@ class RevisionBoundaryTest(unittest.TestCase):
         self.assertEqual(res["code"], 2, res)
         self.assertEqual([i.get("check") for i in res["notChecked"] + res["infra"]
                           if i.get("reasonCode") == "revision-missing"], ["probes-client"])
+        self.assertIsNone(self.first_call(calls, "admission.yax"))
         self.assertIsNone(self.first_call(calls, "yaxunit.run"))
         self.assertIsNone(self.first_call(calls, "db_config_changed"))
 
@@ -610,14 +620,18 @@ class RevisionBoundaryTest(unittest.TestCase):
                     if matches:
                         self.assertEqual(res["code"], 0, res)
                         dump = self.first_call(calls, "/DumpConfigToFiles")
+                        admission = self.first_call(calls, "admission.yax")
                         yax = self.first_call(calls, "yaxunit.run")
                         self.assertIsNotNone(dump, calls)
+                        self.assertIsNotNone(admission, calls)
                         self.assertIsNotNone(yax, calls)
-                        self.assertLess(dump, yax)
+                        self.assertLess(dump, admission)
+                        self.assertLess(admission, yax)
                         self.assertIn("Server:", calls[yax])
                     else:
                         self.assertEqual(res["code"], 2, res)
                         self.assertIsNotNone(self.first_call(calls, "/DumpConfigToFiles"))
+                        self.assertIsNone(self.first_call(calls, "admission.yax"))
                         self.assertIsNone(self.first_call(calls, "yaxunit.run"))
                         self.assertIsNone(self.first_call(calls, "db_config_changed"))
                         self.assertEqual([i.get("check") for i in res["notChecked"] + res["infra"]

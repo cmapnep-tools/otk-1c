@@ -19,6 +19,8 @@ def _ibcmd(bin_dir, env):
     if tool == "ibcmd":
         return False, ("не найден, а environment.ibTool = ibcmd — сборка завершится сбоем: установите компоненты "
                        "сервера 1С:Предприятия или выберите ibTool = designer")
+    if env.get("connection") and env.get("preinstalledTools") is True:
+        return False, "не найден, для предустановленных YAxUnit и otk не нужен"
     return False, ("не найден (ставится с компонентами сервера 1С): полная загрузка — Конфигуратором, втрое "
                    "медленнее; безопасный режим расширений YAxUnit снимается через COM (без COM пробы YAxUnit "
                    "недоступны)")
@@ -46,6 +48,8 @@ def environment(cfg):
         out["ib"] = (ib_ok, target or "не задана (--ib или --connection; без них — только статика)")
     cfe = env.get("yaxunit")
     out["yaxunit"] = (bool(cfe and Path(cfe).exists()), cfe or "не задан (--yaxunit; ОТК его не скачивает)")
+    if env.get("connection") and env.get("preinstalledTools") is True:
+        out["yaxunit"] = (True, "предустановленные YAxUnit и otk по настройке, проверяются при запуске")
     if not platform.WINDOWS:
         out["display"] = desktop.display_status()
         out["com"] = (False, "только Windows")

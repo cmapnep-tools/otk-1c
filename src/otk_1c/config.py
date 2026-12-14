@@ -41,7 +41,8 @@ BOOL_VARS = {"hiddenDesktop"}
 # None — ключи раздела проверяет его потребитель (checks.modes, analyzers.fail_codes, platform_api)
 KNOWN: dict[str, set[str] | None] = {
     "project": {"source", "parent", "extension"},
-    "environment": {"ib", "user", "password", "connection", "keepTools", "loadProject", "platform", "comConnector",
+    "environment": {"ib", "user", "password", "connection", "preinstalledTools", "keepTools", "loadProject", "platform",
+                    "comConnector",
                     "bslls", "bsllsTimeout", "bsllsBatchMB", "yaxunit", "ibTool", "analyzer", "bslAnalyzer",
                     "bslAnalyzerTimeout", "edtcli", "edtTimeout", "hiddenDesktop", "contexts", "requiredContexts",
                     "ordinaryApplication", "ciExclusiveCheckout", "ciParallelAnalyzers", "ciExtCheckCache",
