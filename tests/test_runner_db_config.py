@@ -340,7 +340,8 @@ class DbConfigTest(unittest.TestCase):
             def restore(self):
                 return "рабочая база восстановлена"
 
-        with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False):
+        with mock.patch("otk_1c.gate.runner.db_config_changed", lambda platform, progid: False), \
+                mock.patch("otk_1c.probes.executors.com.available", return_value=(True, "")):
             runner._run(tmp, plan, cfg, tmp / "run", source, log=lambda *a: None, session=Session(platform),
                         gate=gate)
         designer_calls = [call for call in platform.calls if call != "unlock"]
