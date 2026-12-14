@@ -13,7 +13,7 @@ from ..lang import platform_texts
 from ..probes import build, executors, ext_evidence, ib_tools, revision, userbase
 from ..probes.executors import com, owner_of, yaxunit
 from ..probes.platform import Platform, com_progid
-from ..sources import gitdiff, layout
+from ..sources import changes as changes_mod, gitdiff, layout
 from . import report
 
 RUNTIME = ("probes-server", "probes-client", "queries", "scenarios", "smoke")   # исполняют конфигурацию БД
@@ -79,20 +79,33 @@ def _normalize(results, modules):
     return out
 
 
+def check_names(plan, cfg):
+    """Имя расширения проекта и сценарных расширений не должно совпадать со служебными именами ОТК: иначе
+    загрузка или возврат рабочей базы перезапишет инструмент. Проверяется до создания сеанса и загрузки."""
+    extension = (cfg.get("project") or {}).get("extension")
+    if extension:
+        ib_tools.check_name(extension, what="расширение проекта")
+    for ext in plan.get("scenarioExtensions") or ():
+        if isinstance(ext, dict) and ext.get("name"):
+            ib_tools.check_name(ext["name"], what="сценарное расширение")
+
+
 def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None):
     """Шаг run. environment.connection — рабочая база пользователя (userbase.py): всё, что ОТК в неё
     поставил, после проверки возвращается к прежнему виду — и при сбое тоже. gate (checks.Gate) — какие
     проверки выполнять; без него — по [checks] настроек. static — результат шага static (зависимые модули)."""
     gate = gate or checks.Gate(cfg)
     env = cfg["environment"]
+    check_names(plan, cfg)
+    changes_mod.verify_plan_inputs(repo, plan)
     own, plan = plan, model.with_dependents(plan, static)       # run.json — с отпечатком плана collect
     if not env.get("connection"):
-        out = _run(repo, plan, cfg, run_dir, tree_root, log, gate=gate)
-        return write(run_dir, {**out, "notes": base_notes(plan) + out["notes"]}, gate, own)
+        out = _run(repo, plan, cfg, run_dir, tree_root, log, gate=gate, _inputs_checked=True)
+        return write(run_dir, {**out, "notes": base_notes(plan, env) + out["notes"]}, gate, own)
     session = userbase.Session(Platform(env, Path(run_dir)), run_dir, bool(env.get("keepTools", False)), log)
     session.platform.unlock()             # база занята (Конфигуратор, сеанс) — не начинать, ничего не трогать
     try:
-        out = _run(repo, plan, cfg, run_dir, tree_root, log, session, gate)
+        out = _run(repo, plan, cfg, run_dir, tree_root, log, session, gate, _inputs_checked=True)
     except BaseException as e:
         restore(session, log, e)
         raise
@@ -113,10 +126,13 @@ def restore(session, log, error=None):
     return restored
 
 
-def base_notes(plan):
-    """Примечание шага run без git с «было» (контракт загрузки — build.build_dirs)."""
-    return (["копия ИБ считается загруженной выгрузкой «было» (--base-dir): загружены только отличия"]
-            if plan.get("baseDir") and not plan.get("vendor") else [])
+def base_notes(plan, env=None):
+    """Примечание шага run без git с «было» (контракт загрузки — build.build_dirs). В рабочей базе
+    (environment.connection), в том числе с loadProject = true, копия не считается загруженной «было»."""
+    env = env or {}
+    if plan.get("baseDir") and not plan.get("vendor") and not env.get("connection"):
+        return ["копия ИБ считается загруженной выгрузкой «было» (--base-dir): загружены только отличия"]
+    return []
 
 
 def write(run_dir, out, gate, plan):
@@ -323,10 +339,13 @@ def _apply_db_config(ctx, session, runtime=RUNTIME):
     return note
 
 
-def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None):
+def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None, *, _inputs_checked=False):
     """Сборка копии ИБ, затем исполнители реестра executors.EXECUTORS по порядку: сначала каждый выбирает
     своё (решения реестра проверок — в порядке реестра), затем выполняет выбранное и переданное ему."""
     env = cfg["environment"]
+    if not _inputs_checked:
+        check_names(plan, cfg)
+        changes_mod.verify_plan_inputs(repo, plan)
     run_dir = Path(run_dir)
     platform = session.platform if session else Platform(env, run_dir)
     parent = cfg["project"].get("parent")

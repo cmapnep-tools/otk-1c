@@ -324,6 +324,10 @@ class TestRunStep(unittest.TestCase):
                 got = runner.write(tmp, out, gate, plan)
                 self.assertEqual(schema_check.errors(got, schema_check.load("run")), [])
         self.assertEqual(runner.base_notes(plan)[0][:30], "копия ИБ считается загруженной")
+        self.assertEqual(runner.base_notes(plan, {"ib": "D:/ib"})[0][:30], "копия ИБ считается загруженной")
+        for env in ({"connection": "/Ftest", "loadProject": True},
+                    {"connection": "/Ftest"}):
+            self.assertEqual(runner.base_notes(plan, env), [], env)
 
     def test_plan_notes(self):
         cfg = config._merge(config.DEFAULTS, {"checks": {"analyzers": "off"}, "project": {"extension": "Расш"}})

@@ -17,7 +17,7 @@ from typing import Any
 from .. import analyzers, cancellation, checks, config, critical, model
 from ..analyzers import bsla_cache
 from ..errors import InfraError
-from ..probes import build as build_mod, designer_check, edt, ext_evidence
+from ..probes import build as build_mod, designer_check, edt, ext_evidence, ib_tools
 from ..probes.platform import Platform, find_platform, platform_version
 from ..sources import (
     checkout,
@@ -263,6 +263,8 @@ def designer_step(repo: Path, cfg: dict, run_dir: Path, plan: dict, built: bool,
     out: dict[str, Any] = {"ran": False, "modes": [], "findings": [], "notes": [], "infra": [], "timings": {}}
     ext = cfg["project"].get("extension")
     try:
+        if ext:
+            ib_tools.check_name(ext, what="расширение проекта")
         if env.get("connection"):
             raise InfraError("--designer — только в своей копии ИБ (environment.ib), не в рабочей базе",
                              code="config-invalid")
@@ -922,10 +924,10 @@ def _platform_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, plan
     except edt.NoEdtcli:
         # исходники EDT, нужен экспорт, а 1cedtcli нет (правки одних модулей грузятся и без него)
         not_run(checks.DEPS["edtcli"])
-        runner.write(run_dir, {"notes": runner.base_notes(plan)}, gate, plan)
+        runner.write(run_dir, {"notes": runner.base_notes(plan, env)}, gate, plan)
         skip_designer = "проверка Конфигуратором не выполнялась: нет 1cedtcli для экспорта EDT"
     except InfraError as e:
-        runner.write(run_dir, {"notes": runner.base_notes(plan),
+        runner.write(run_dir, {"notes": runner.base_notes(plan, env),
                                "infra": [{"message": str(e), "reasonCode": e.code}]}, gate, plan)
         skip_designer = "проверка Конфигуратором не выполнялась: сбой шага run"
     timings["run"] = round(time.time() - t, 1)

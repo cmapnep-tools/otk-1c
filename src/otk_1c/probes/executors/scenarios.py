@@ -31,6 +31,8 @@ def _digest(path):
 
 def install(platform, run_dir, tree_root, extensions, log=print):
     """Загрузить и применить изменившиеся тестовые расширения. Возвращает число загруженных."""
+    for ext in extensions:
+        ib_tools.check_name(ext.get("name"), what="сценарное расширение")
     state_file = Path(run_dir) / "scenarios-state.json"
     state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
     loaded = 0
@@ -120,6 +122,9 @@ class Scenarios:
 
     def run(self, ctx, items):
         plan, run_dir, tree_root = ctx.plan, Path(ctx.run_dir), Path(ctx.tree_root)
+        for ext in plan.get("scenarioExtensions") or ():
+            if isinstance(ext, dict) and ext.get("name"):
+                ib_tools.check_name(ext["name"], what="сценарное расширение")
         if ctx.tools_conflict:            # YAxUnit не запустится — тестовые расширения не ставить
             return resolving_conflicts(ctx, None, self.checks, "сценарии не выполнены")
         ctx.ensure_tools()

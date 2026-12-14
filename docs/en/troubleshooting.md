@@ -15,6 +15,14 @@
   dump paths are added to it (up to 200 characters in ERP). Keep the run directory short and outside the
   repository: `OTK_RUN_DIR=D:/otk` or `environment.runDir`; OTK warns about a `runDir` inside the working tree.
 - **“1C platform not found”** — set `environment.platform` or `OTK_PLATFORM` (the `bin` directory).
+- **“plan inputs changed after collect”** — the plan was saved for `--worktree` or `--dir` with `--base-dir`, and the
+  sources or directories changed after `collect`: `run` rejects the probes before loading the infobase
+  (`input-changed`). Recompute the plan (`otk collect`) or run `gate --worktree` — it snapshots the working tree into
+  a commit and does not depend on later edits.
+- **“matches an OTK service extension”** — `project.extension` or a scenario extension is named `otk`, `YAXUNIT`,
+  `otk_check`, `otkc_control` or `otk_avail` (case-insensitive): OTK would overwrite or delete it when returning the
+  production infobase, so the run is rejected with a settings error (`config-invalid`) before any load. Use another
+  name.
 - **“COM unavailable” / “connection failed”** — COM has priority (it is faster), but the check does not depend on it:
   if the connector of the version of the infobase platform is not registered (`V83`/`V85.COMConnector`) or does not
   connect for a reason other than the code (a different version, a license), the server probes and query parsing go
