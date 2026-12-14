@@ -275,11 +275,9 @@ def _apply_db_config(ctx, session, runtime=RUNTIME):
         ctx.timings["revisionDump"] = round(state.seconds, 1)
         ctx.notes.append(note)
         ctx.log(note)
-    # проверка «применено к БД» — после выгрузки (остаточная гонка: сторонний Конфигуратор/EDT может менять базу)
-    changed = db_config_changed(platform, progid)
-    if changed is False and (state is None or state.status == "present"):
-        return None
     if state is not None and state.status != "present":
+        # редакция не подтверждена: КонфигурацияИзменена() не проверяем — её подключение через COM могло бы
+        # исполнить стартовый код старой базы до блока; на вердикт это уже не влияет
         if state.status == "mismatch":
             reason = ("база не содержит редакцию проекта (сравнены только изменённые файлы плана): "
                       f"{state.describe()}")
@@ -289,17 +287,23 @@ def _apply_db_config(ctx, session, runtime=RUNTIME):
                       f"{state.describe()}")
             note = "изменённый набор проекта в рабочей базе не подтверждён: пробы исполнения не выполнялись"
         code = "revision-missing"
-    elif changed is True:
-        reason = ("основная конфигурация рабочей базы не применена к БД (КонфигурацияИзменена): "
-                  "пробы исполнили бы прежний код — обновите конфигурацию базы данных")
-        code = "base-not-applied"
-        note = "конфигурация БД рабочей базы не обновлена: пробы исполнения не выполнялись"
     else:
-        reason = ("применение конфигурации к БД не проверить (COM): пробы исполнили бы "
-                  "неизвестный код — проверьте обновление базы или задайте loadProject = true")
-        code = "base-check-failed"
-        note = ("применение конфигурации рабочей базы к БД не проверено (COM): "
-                "пробы исполнения не выполнялись")
+        # проверка «применено к БД» — после выгрузки (остаточная гонка: сторонний Конфигуратор/EDT может
+        # менять базу); для present и --vendor это часть проверки применения
+        changed = db_config_changed(platform, progid)
+        if changed is False:
+            return None
+        if changed is True:
+            reason = ("основная конфигурация рабочей базы не применена к БД (КонфигурацияИзменена): "
+                      "пробы исполнили бы прежний код — обновите конфигурацию базы данных")
+            code = "base-not-applied"
+            note = "конфигурация БД рабочей базы не обновлена: пробы исполнения не выполнялись"
+        else:
+            reason = ("применение конфигурации к БД не проверить (COM): пробы исполнили бы "
+                      "неизвестный код — проверьте обновление базы или задайте loadProject = true")
+            code = "base-check-failed"
+            note = ("применение конфигурации рабочей базы к БД не проверено (COM): "
+                    "пробы исполнения не выполнялись")
     for name in runtime:
         ctx.gate.block(name, reason, code)
     return note

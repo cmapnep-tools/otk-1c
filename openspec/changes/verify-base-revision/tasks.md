@@ -38,3 +38,10 @@
   `/DumpConfigToFiles` раньше COM-сеанса, отсутствие выгрузки/блока при пустом списке проб YAxUnit, цель
   `probes-client` для `session-start`, COM-only и `queries` через COM, `--vendor --connection`.
 - [x] 3.3 Документация, CHANGELOG и OpenSpec: фактическая модель исполнения.
+
+## 4. Ревью 6fce76b: без Connect после отрицательной сверки
+
+- [x] 4.1 `_apply_db_config`: при `mismatch`/`unknown` не вызывать `db_config_changed` (Connect) — сразу блок
+  `revision-missing`; для `present` и `--vendor --connection` поведение прежнее.
+- [x] 4.2 Тесты: отсутствие `com.run` и `db_config_changed` при расхождении/неподтверждённой редакции;
+  документация различает `com.available` и `Connect`.

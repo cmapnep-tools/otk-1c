@@ -139,6 +139,33 @@ class DbConfigTest(unittest.TestCase):
         self.assertIsNone(note)
         self.assertEqual(events, ["revision", "com"])
 
+    def test_session_bad_revision_skips_db_config_changed(self):
+        """Расхождение/неподтверждённая редакция: КонфигурацияИзменена() через COM не вызывается — её Connect
+        мог бы исполнить стартовый код базы до блока; блок — revision-missing."""
+        for matches in ("mismatch", "unknown"):
+            for applied in (False, True, None):
+                with self.subTest(matches=matches, applied=applied):
+                    ctx = Ctx(Platform())
+                    state = RevisionState(
+                        matches, compared=[],
+                        mismatched=[MODULE] if matches == "mismatch" else [],
+                        unchecked=[{"path": MODULE, "reason": "метаданные"}]
+                        if matches == "unknown" else [])
+                    calls = []
+
+                    def fake_changed(platform, progid, _calls=calls, _applied=applied):
+                        _calls.append(progid)
+                        return _applied
+
+                    with mock.patch("otk_1c.gate.runner.db_config_changed", fake_changed), \
+                            mock.patch("otk_1c.gate.runner.revision.revision_state",
+                                       lambda *args, _state=state: _state):
+                        note = runner._apply_db_config(ctx, object())
+                    self.assertEqual(calls, [])
+                    self.assertIsNotNone(note)
+                    self.assertEqual({n.get("reasonCode") for n in ctx.gate.not_checked}, {"revision-missing"})
+                    self.assertFalse(any(ctx.gate.enabled(n) for n in runner.RUNTIME))
+
     def test_vendor_skips_revision_check(self):
         """--vendor: head — выгрузка самой ИБ, статус A — отличие от поставщика; сверка редакции не выполняется."""
         ctx = Ctx(Platform())
