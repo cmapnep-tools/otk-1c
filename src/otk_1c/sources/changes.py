@@ -7,7 +7,7 @@ import stat
 from pathlib import Path
 
 from ..errors import InfraError
-from . import dirdiff, gitdiff
+from . import dirdiff, gitdiff, layout
 
 
 def changed_files(plan: dict) -> list[tuple[str, str]]:
@@ -53,6 +53,42 @@ def _file_hash(path):
     return h.hexdigest()
 
 
+class ReadSet:
+    """Храним только SHA-256 байтов, переданных парсеру, включая отсутствие файла."""
+
+    def __init__(self):
+        self.seen = {}
+
+    def _record(self, path, digest):
+        # Не схлопывать имена в чувствительных к регистру каталогах Windows.
+        if self.seen.setdefault(str(path), digest) != digest:
+            raise InfraError("вход изменился во время collect: повторите проверку", code="input-changed")
+        return digest
+
+    def read(self, root, rel):
+        path = Path(root) / rel
+        try:
+            try:
+                mode = path.stat().st_mode
+            except FileNotFoundError:
+                self._record(path, "")
+                return None
+            if not stat.S_ISREG(mode):
+                self._record(path, f"special:{stat.S_IFMT(mode):#o}")
+                return None
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise InfraError("не удалось прочитать вход collect", code="input-changed") from exc
+        self._record(path, hashlib.sha256(raw).hexdigest())
+        return layout.decode(raw)
+
+    def fingerprint(self, path):
+        try:
+            return self._record(path, _file_hash(path))
+        except OSError as exc:
+            raise InfraError("не удалось подтвердить вход collect", code="input-changed") from exc
+
+
 def _input_paths(plan: dict):
     """Список путей-входов плана (относительно корня выгрузки) или None — поле отсутствует/непригодно."""
     paths = plan.get("inputPaths")
@@ -67,7 +103,7 @@ def _digest(kind, rows, inputs=(), **extra):
     return hashlib.sha256(b"otk-input-v1\0" + payload).hexdigest()
 
 
-def worktree_digest(repo, base_sha, prefix, changes, inputs=()):
+def worktree_digest(repo, base_sha, prefix, changes, inputs=(), *, fingerprint=_file_hash):
     """Отпечаток содержимого рабочего дерева по изменённым файлам и прочитанным collect входам (описания
     объектов, конфигурация; плюс baseSha и пути со статусами): повторная правка уже изменённого файла и
     правка файла метаданных вне диффа меняют отпечаток при том же списке путей. Пути changes и inputs — от
@@ -77,31 +113,31 @@ def worktree_digest(repo, base_sha, prefix, changes, inputs=()):
     for c in changes:
         rel = c.path
         old = c.old_path or ""
-        head_hash = "" if c.status == "D" else _file_hash(root / rel)
+        head_hash = "" if c.status == "D" else fingerprint(root / rel)
         rows.append([c.status, rel, old, head_hash])
-    deps = [[rel, _file_hash(root / rel)] for rel in sorted(set(inputs))]
+    deps = [[rel, fingerprint(root / rel)] for rel in sorted(set(inputs))]
     return _digest("worktree", rows, deps, baseSha=base_sha)
 
 
-def parent_inputs_digest(parent, paths):
+def parent_inputs_digest(parent, paths, *, fingerprint=_file_hash):
     """Отпечаток прочитанных collect входов основной конфигурации (родителя расширения) по её текущему
     содержимому: описание модуля или конфигурация родителя могут измениться отдельно от диффа расширения."""
     root = Path(parent)
-    rows = [[rel, _file_hash(root / rel)] for rel in sorted(set(paths))]
+    rows = [[rel, fingerprint(root / rel)] for rel in sorted(set(paths))]
     return _digest("parent", rows)
 
 
-def dirs_digest(base_dir, head_dir, changes, inputs=()):
+def dirs_digest(base_dir, head_dir, changes, inputs=(), *, fingerprint=_file_hash):
     """Отпечаток содержимого обоих каталогов по изменённым файлам и прочитанным collect входам (статус, пути,
     содержимое «было» и «стало»)."""
     rows = []
     for c in changes:
-        base_hash = _file_hash(Path(base_dir) / c.path) if base_dir and c.status in ("M", "D") else ""
-        head_hash = _file_hash(Path(head_dir) / c.path) if c.status in ("A", "M") else ""
+        base_hash = fingerprint(Path(base_dir) / c.path) if base_dir and c.status in ("M", "D") else ""
+        head_hash = fingerprint(Path(head_dir) / c.path) if c.status in ("A", "M") else ""
         rows.append([c.status, c.path, c.old_path or "", base_hash, head_hash])
     deps = [[rel,
-             _file_hash(Path(base_dir) / rel) if base_dir else "",
-             _file_hash(Path(head_dir) / rel)] for rel in sorted(set(inputs))]
+             fingerprint(Path(base_dir) / rel) if base_dir else "",
+             fingerprint(Path(head_dir) / rel)] for rel in sorted(set(inputs))]
     return _digest("dirs", rows, deps)
 
 

@@ -90,7 +90,7 @@ def check_names(plan, cfg):
             ib_tools.check_name(ext["name"], what="сценарное расширение")
 
 
-def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None):
+def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None, *, defer_verify=False):
     """Шаг run. environment.connection — рабочая база пользователя (userbase.py): всё, что ОТК в неё
     поставил, после проверки возвращается к прежнему виду — и при сбое тоже. gate (checks.Gate) — какие
     проверки выполнять; без него — по [checks] настроек. static — результат шага static (зависимые модули)."""
@@ -100,10 +100,17 @@ def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None):
     parent_root = config.parent_dir(repo, cfg)           # один разрешённый каталог для сверки и исполнения
     changes_mod.verify_plan_inputs(repo, plan, parent=parent_root)
     own, plan = plan, model.with_dependents(plan, static)       # run.json — с отпечатком плана collect
+
+    def finish(out):
+        # В gate финальная сверка выполняется после designer, здесь — после восстановления ИБ.
+        if not defer_verify:
+            changes_mod.verify_plan_inputs(repo, own, parent=config.parent_dir(repo, cfg))
+        return write(run_dir, out, gate, own)
+
     if not env.get("connection"):
         out = _run(repo, plan, cfg, run_dir, tree_root, log, gate=gate, _inputs_checked=True,
                    parent_root=parent_root)
-        return write(run_dir, {**out, "notes": base_notes(plan, env) + out["notes"]}, gate, own)
+        return finish({**out, "notes": base_notes(plan, env) + out["notes"]})
     session = userbase.Session(Platform(env, Path(run_dir)), run_dir, bool(env.get("keepTools", False)), log)
     session.platform.unlock()             # база занята (Конфигуратор, сеанс) — не начинать, ничего не трогать
     try:
@@ -117,7 +124,7 @@ def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None):
     out["notes"].append(restored)
     if session.unrestored:                # проверка прошла, а база не возвращена — не зелёный прогон
         out["infra"] = out.get("infra", []) + [{"message": restored, "reasonCode": "restore-failed"}]
-    return write(run_dir, out, gate, own)
+    return finish(out)
 
 
 def restore(session, log, error=None):

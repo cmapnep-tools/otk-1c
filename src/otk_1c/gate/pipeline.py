@@ -420,9 +420,16 @@ def _verify_inputs(repo: Path, opts: GateOptions, plan: dict, admitted: workspac
                    session: bsla_cache.Session | None, parent_check: Callable[[], bool] | None,
                    verification: dict[str, Any]) -> bool:
     stale = False
+    if plan.get("headDir") and not plan.get("vendor"):
+        try:
+            changes_mod.verify_plan_inputs(repo, plan)
+        except InfraError as exc:
+            if exc.code != "input-changed":
+                raise
+            stale = True
     if admitted is not None:
         with checkout.phase(verification, "finalStamp"):
-            stale = not admitted.stable()
+            stale |= not admitted.stable()
         verification["finalStampValid"] = not stale
     stale |= session is not None and session.changed()
     stale |= parent_check is not None and not parent_check()
@@ -663,6 +670,8 @@ def _record_contract(plan: dict, opts: GateOptions, cfg: dict, gate: checks.Gate
         plan["requireBslls"] = True
     critical.record(plan, cfg)
     _record_input_policy(plan, opts)
+    if plan.get("headDir") and not plan.get("vendor"):
+        plan["verifyCheckoutInput"] = True
     if parent_digest:
         plan["parentDigest"] = parent_digest
         plan["verifyCheckoutInput"] = True
@@ -920,7 +929,7 @@ def _platform_step(repo: Path, cfg: dict, run_dir: Path, opts: GateOptions, plan
     t = time.time()
     try:
         run_out = runner.run(repo, plan, cfg, run_dir, workspace.tree_root(repo, plan, run_dir),
-                             log=lambda m: log(f"  {m}"), gate=gate, static=static_res)
+                             log=lambda m: log(f"  {m}"), gate=gate, static=static_res, defer_verify=True)
         timings.update({f"run.{k}": v for k, v in run_out["timings"].items()})
         if any(r["kind"] == "load" for r in run_out["results"]):
             skip_designer = "проверка Конфигуратором не выполнялась: выгрузка не загружается в копию ИБ"
