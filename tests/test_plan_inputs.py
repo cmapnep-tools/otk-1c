@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -236,14 +237,16 @@ class PlanInputsTest(unittest.TestCase):
         module = next(m for m in plan["modules"] if m["path"] == M_PATH)
         self.assertNotIn("Server", module["contexts"])
         self.assertIn("ThinClient", module["contexts"])
-        changes.verify_plan_inputs(self.tmp, plan)                   # неизменный родитель — план годен
+        changes.verify_plan_inputs(self.tmp, plan, parent=parent)     # неизменный родитель — план годен
         write(parent, "CommonModules/М.xml", FLAGS)                  # Server включён в родителе
         fresh = collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=parent)
         self.assertIn("Server", next(m for m in fresh["modules"] if m["path"] == M_PATH)["contexts"])
+        cfg = config._merge(self.cfg, {"project": {"parent": str(parent)}})
         with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")):
             with self.assertRaises(InfraError) as error:
-                runner.run(self.tmp, plan, self.cfg, self.tmp / "run-parent", self.tmp, log=lambda *_a: None)
+                runner.run(self.tmp, plan, cfg, self.tmp / "run-parent", self.tmp, log=lambda *_a: None)
         self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("изменились", str(error.exception))
         self.assertIn("основной конфигурации", str(error.exception))
         self.assertIn("otk collect", str(error.exception))
 
@@ -267,13 +270,166 @@ class PlanInputsTest(unittest.TestCase):
         self.assertIn("CommonModules/М.xml", plan["parentPaths"])
         self.assertEqual(next(m for m in plan["modules"] if m["path"] == M_PATH)["contexts"],
                          ["ThinClient", "ExternalConnection"])
-        changes.verify_plan_inputs(repo, plan)
+        changes.verify_plan_inputs(repo, plan, parent=parent)
         write(parent, "CommonModules/М.xml", FLAGS)
+        cfg = config._merge(self.cfg, {"project": {"parent": str(parent)}})
         with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")):
             with self.assertRaises(InfraError) as error:
-                runner.run(repo, plan, self.cfg, self.tmp / "run-wt-parent", repo, log=lambda *_a: None)
+                runner.run(repo, plan, cfg, self.tmp / "run-wt-parent", repo, log=lambda *_a: None)
         self.assertEqual(error.exception.code, "input-changed")
+        self.assertIn("изменились", str(error.exception))
         self.assertIn("основной конфигурации", str(error.exception))
+
+    def test_cli_run_rejects_parent_path_switch(self):
+        """Проверка и исполнение используют один разрешённый каталог родителя: подмена пути A на B в --parent
+        или project.parent отклоняет старый план до открытия платформы и сеанса, а не проверяет файлы A."""
+        repo = self.tmp / "cli-repo"
+        repo.mkdir()
+        ext = self.tmp / "cli-ext"
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, M_PATH, HEAD_MODULE)
+        main_a, main_b = self.tmp / "main-a", self.tmp / "main-b"
+        for directory, flags in ((main_a, CLIENT_FLAGS), (main_b, FLAGS)):
+            write(directory, "Configuration.xml", CONFIG)
+            write(directory, "CommonModules/М.xml", flags)
+        plan_path = self.tmp / "cli-plan" / "otk.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["collect", "--repo", str(repo), "--dir", str(ext),
+                             "--parent", str(main_a), "--out", str(plan_path)])
+        self.assertEqual(code, 0)
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        self.assertEqual(Path(plan["parentDir"]), main_a.resolve())
+        module = next(m for m in plan["modules"] if m["path"] == M_PATH)
+        self.assertNotIn("Server", module["contexts"])
+        fresh = collect.collect_dirs(None, ext, ["Server", "ThinClient"], parent=main_b)
+        self.assertIn("Server", next(m for m in fresh["modules"] if m["path"] == M_PATH)["contexts"])
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = cli.main(["static", "--repo", str(repo), "--plan", str(plan_path), "--parent", str(main_b)])
+        self.assertEqual(code, 2)
+        self.assertIn("не совпадает", err.getvalue())
+        self.assertIn("основной конфигурации", err.getvalue())
+        self.assertFalse((plan_path.parent / "static.json").exists())
+
+        relative_b = Path(os.path.relpath(main_b, repo)).as_posix()
+        for label, setup, argv in (
+            ("cli-parent", None, ["--parent", str(main_b)]),
+            ("config-parent", f'[project]\nparent = "{relative_b}"\n', []),
+        ):
+            with self.subTest(label=label):
+                toml = repo / "otk.toml"
+                if setup is not None:
+                    toml.write_text(setup, encoding="utf-8")
+                elif toml.exists():
+                    toml.unlink()
+                with mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")), \
+                        mock.patch.object(runner, "Platform", side_effect=AssertionError("платформа не нужна")), \
+                        mock.patch.object(runner.userbase, "Session", side_effect=AssertionError("сеанс не нужен")), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = cli.main(["run", "--repo", str(repo), "--plan", str(plan_path), *argv])
+                self.assertEqual(code, 2)
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertIn("не совпадает", err.getvalue())
+                self.assertIn("основной конфигурации", err.getvalue())
+                self.assertIn("otk collect", err.getvalue())
+                self.assertFalse((plan_path.parent / "run.json").exists())
+
+    def test_cli_rejects_plan_without_parent_fields_and_missing_parent(self):
+        """Старый план расширения без полей родителя при настроенном parent отклоняется с просьбой пересчитать
+        план; план с родителем при запуске без родителя тоже отклоняется, а не проверяется молча."""
+        repo = self.tmp / "cli-old-repo"
+        repo.mkdir()
+        ext = self.tmp / "cli-old-ext"
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, M_PATH, HEAD_MODULE)
+        main = self.tmp / "main-old"
+        write(main, "Configuration.xml", CONFIG)
+        write(main, "CommonModules/М.xml", FLAGS)
+        plan_path = self.tmp / "cli-old-plan" / "otk.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["collect", "--repo", str(repo), "--dir", str(ext),
+                             "--parent", str(main), "--out", str(plan_path)])
+        self.assertEqual(code, 0)
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        old_path = plan_path.with_name("old.json")
+        old_path.write_text(json.dumps({k: v for k, v in plan.items()
+                                        if k not in ("parentDir", "parentPaths", "parentInputDigest")},
+                                       ensure_ascii=False), encoding="utf-8")
+        relative_main = Path(os.path.relpath(main, repo)).as_posix()
+        toml = repo / "otk.toml"
+        for label, target, expect in (
+            ("missing-run-parent", plan_path, "запуск без основной конфигурации"),
+            ("legacy-plan", old_path, "без отпечатка входов основной конфигурации"),
+        ):
+            if label == "legacy-plan":
+                toml.write_text(f'[project]\nparent = "{relative_main}"\n', encoding="utf-8")
+            elif toml.exists():
+                toml.unlink()
+            with self.subTest(label=label), \
+                    mock.patch.object(runner, "_run", side_effect=AssertionError("пробы не должны начинаться")), \
+                    mock.patch.object(runner, "Platform", side_effect=AssertionError("платформа не нужна")), \
+                    mock.patch.object(runner.userbase, "Session", side_effect=AssertionError("сеанс не нужен")), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                code = cli.main(["run", "--repo", str(repo), "--plan", str(target)])
+            self.assertEqual(code, 2)
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertIn(expect, err.getvalue())
+            self.assertIn("otk collect", err.getvalue())
+            self.assertIn("gate", err.getvalue())
+
+    def test_cli_collect_parent_relative_to_cwd_and_missing_error(self):
+        """Относительный --parent разрешается от текущего каталога (как остальные пути CLI), а не от --repo;
+        несуществующий или неразрешимый родитель — ошибка collect, а не молчаливый запуск без него."""
+        other = self.tmp / "cwd-other"
+        other.mkdir()
+        main_dir = other / "main"
+        write(main_dir, "Configuration.xml", CONFIG)
+        write(main_dir, "CommonModules/М.xml", FLAGS)
+        repo = self.tmp / "repo-rel"
+        repo.mkdir()
+        ext = self.tmp / "ext-rel"
+        write(ext, "Configuration.xml", EXT_CONFIG)
+        write(ext, "CommonModules/М.xml", ADOPTED)
+        write(ext, M_PATH, HEAD_MODULE)
+        plan_path = self.tmp / "rel-plan.json"
+        cwd = Path.cwd()
+        os.chdir(other)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(["collect", "--repo", str(repo), "--dir", str(ext),
+                                 "--parent", "main", "--out", str(plan_path)])
+            self.assertEqual(code, 0)
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertEqual(Path(plan["parentDir"]), main_dir.resolve())
+            self.assertIn("CommonModules/М.xml", plan["parentPaths"])
+            self.assertIn("Server", next(m for m in plan["modules"] if m["path"] == M_PATH)["contexts"])
+            with mock.patch.object(runner, "_run", return_value=dict(EMPTY_RUN)) as execute, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(["run", "--repo", str(repo), "--plan", str(plan_path), "--parent", "main"])
+            self.assertEqual(code, 0)
+            self.assertTrue(execute.called)
+
+            missing = self.tmp / "missing-plan.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                code = cli.main(["collect", "--repo", str(repo), "--dir", str(ext),
+                                 "--parent", "missing", "--out", str(missing)])
+            self.assertEqual(code, 2)
+            self.assertIn("нет файла конфигурации", err.getvalue())
+            self.assertFalse(missing.exists())
+
+            (repo / "otk.toml").write_text('[project]\nparent = "нет-такой"\n', encoding="utf-8")
+            configured = self.tmp / "configured-missing.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                code = cli.main(["collect", "--repo", str(repo), "--dir", str(ext), "--out", str(configured)])
+            self.assertEqual(code, 2)
+            self.assertIn("нет файла конфигурации", err.getvalue())
+            self.assertFalse(configured.exists())
+        finally:
+            os.chdir(cwd)
 
     def test_worktree_plan_nested_source_paths_strip_prefix_once(self):
         """Выгрузка с префиксом (source = src или cf) и одноимённый вложенный каталог: префикс снимается один

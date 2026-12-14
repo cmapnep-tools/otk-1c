@@ -7,7 +7,7 @@ import json
 import time
 from pathlib import Path
 
-from .. import checks, model
+from .. import checks, config, model
 from ..errors import InfraError
 from ..lang import platform_texts
 from ..probes import build, executors, ext_evidence, ib_tools, revision, userbase
@@ -97,15 +97,18 @@ def run(repo, plan, cfg, run_dir, tree_root, log=print, gate=None, static=None):
     gate = gate or checks.Gate(cfg)
     env = cfg["environment"]
     check_names(plan, cfg)
-    changes_mod.verify_plan_inputs(repo, plan)
+    parent_root = config.parent_dir(repo, cfg)           # один разрешённый каталог для сверки и исполнения
+    changes_mod.verify_plan_inputs(repo, plan, parent=parent_root)
     own, plan = plan, model.with_dependents(plan, static)       # run.json — с отпечатком плана collect
     if not env.get("connection"):
-        out = _run(repo, plan, cfg, run_dir, tree_root, log, gate=gate, _inputs_checked=True)
+        out = _run(repo, plan, cfg, run_dir, tree_root, log, gate=gate, _inputs_checked=True,
+                   parent_root=parent_root)
         return write(run_dir, {**out, "notes": base_notes(plan, env) + out["notes"]}, gate, own)
     session = userbase.Session(Platform(env, Path(run_dir)), run_dir, bool(env.get("keepTools", False)), log)
     session.platform.unlock()             # база занята (Конфигуратор, сеанс) — не начинать, ничего не трогать
     try:
-        out = _run(repo, plan, cfg, run_dir, tree_root, log, session, gate, _inputs_checked=True)
+        out = _run(repo, plan, cfg, run_dir, tree_root, log, session, gate, _inputs_checked=True,
+                   parent_root=parent_root)
     except BaseException as e:
         restore(session, log, e)
         raise
@@ -345,19 +348,20 @@ def _apply_db_config(ctx, session, runtime=RUNTIME):
     return note
 
 
-def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None, *, _inputs_checked=False):
+def _run(repo, plan, cfg, run_dir, tree_root, log=print, session=None, gate=None, *, _inputs_checked=False,
+         parent_root=None):
     """Сборка копии ИБ, затем исполнители реестра executors.EXECUTORS по порядку: сначала каждый выбирает
     своё (решения реестра проверок — в порядке реестра), затем выполняет выбранное и переданное ему."""
     env = cfg["environment"]
     if not _inputs_checked:
         check_names(plan, cfg)
-        changes_mod.verify_plan_inputs(repo, plan)
+        parent_root = config.parent_dir(repo, cfg)
+        changes_mod.verify_plan_inputs(repo, plan, parent=parent_root)
     run_dir = Path(run_dir)
     platform = session.platform if session else Platform(env, run_dir)
-    parent = cfg["project"].get("parent")
-    extension = cfg["project"].get("extension")
+    extension = (cfg.get("project") or {}).get("extension")
     source_root = Path(tree_root) / plan["source"]
-    parent_root = (Path(repo) / parent).resolve() if parent else None
+    parent_root = Path(parent_root) if parent_root is not None else None
     # parent (основная конфигурация) нужен только расширению; у основной конфигурации проверяется source_root
     uses_parent = bool(extension and parent_root)
     config_root = parent_root if uses_parent else source_root
